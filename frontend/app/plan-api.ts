@@ -1,0 +1,163 @@
+export type PlanRequest = {
+  city: string;
+  region?: string;
+  country_code: string;
+  budget: number;
+  currency: string;
+  start_time: string;
+  available_time: string | number;
+  mood: string;
+  interests: string[];
+  constraints: string[];
+};
+
+export type PlannerForm = {
+  city: string;
+  region: string;
+  country_code: string;
+  budget: string;
+  currency: string;
+  start_time: string;
+  available_time: string;
+  mood: string;
+  interests: string;
+  vegetarian: boolean;
+  quiet: boolean;
+  other_constraints: string;
+};
+
+export type TraceStep = {
+  step: string;
+  status: "ok" | "warning" | "error";
+  summary: string;
+};
+
+type Cost = { min: number; max: number };
+export type Stop = {
+  place_id: string;
+  name: string;
+  address: string;
+  maps_url: string;
+  start_time: string;
+  end_time: string;
+  walking_minutes_from_previous: number;
+  estimated_cost: Cost;
+  why_it_fits: string;
+  source_url?: string;
+  attributions: string[];
+};
+
+export type City = { name: string; region?: string; country_code: string };
+export type Itinerary = {
+  city: City;
+  currency: string;
+  source: "demo" | "google";
+  duration_minutes: number;
+  estimated_cost: Cost;
+  stops: Stop[];
+  trade_off?: string;
+};
+
+type StarterStep = {
+  activity: string;
+  start_time: string;
+  end_time: string;
+  spend_cap: number;
+  search_url: string;
+  why_it_fits: string;
+  checks: string[];
+};
+
+export type StarterOutline = { location: string; currency: string; steps: StarterStep[] };
+export type CityChoice = { label: string; city: string; region?: string; country_code: string };
+
+export type PlanResponse = { trace: TraceStep[] } & (
+  | { status: "planned"; plan: Itinerary; mode: "ai" | "fallback" }
+  | { status: "starter_plan"; outline: StarterOutline; reason: "sparse_data" | "lookup_unavailable" }
+  | { status: "needs_input"; field: string; question: string; choices?: CityChoice[] }
+  | { status: "no_plan"; field: string; message: string; next_step: string }
+  | { status: "invalid_input"; message: string; field_errors: Record<string, string> }
+  | { status: "server_error"; message: string }
+);
+
+export const emptyForm: PlannerForm = {
+  city: "",
+  region: "",
+  country_code: "IN",
+  budget: "2000",
+  currency: "INR",
+  start_time: "10:00",
+  available_time: "4 hours",
+  mood: "",
+  interests: "",
+  vegetarian: false,
+  quiet: false,
+  other_constraints: "",
+};
+
+export const bangaloreExample: PlannerForm = {
+  ...emptyForm,
+  city: "Bangalore",
+  mood: "tired but wants to do something fun",
+  interests: "food, music, walks",
+  vegetarian: true,
+  quiet: true,
+};
+
+function entries(value: string): string[] {
+  return value.split(",").map((entry) => entry.trim()).filter(Boolean);
+}
+
+export function toRequest(form: PlannerForm): PlanRequest {
+  const duration = form.available_time.trim();
+  const constraints = entries(form.other_constraints);
+  if (form.vegetarian) constraints.unshift("vegetarian");
+  if (form.quiet) constraints.push("avoid crowded places");
+
+  return {
+    city: form.city.trim(),
+    region: form.region.trim() || undefined,
+    country_code: form.country_code.trim().toUpperCase(),
+    budget: Number(form.budget),
+    currency: form.currency.trim().toUpperCase(),
+    start_time: form.start_time,
+    available_time: /^\d+$/.test(duration) ? Number(duration) : duration,
+    mood: form.mood.trim(),
+    interests: entries(form.interests),
+    constraints,
+  };
+}
+
+export async function createPlan(request: PlanRequest): Promise<PlanResponse> {
+  const response = await fetch("/api/plan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+
+  if (!response.headers.get("content-type")?.includes("application/json")) {
+    throw new Error("Unexpected planner response");
+  }
+  return response.json();
+}
+
+export function money(value: number, currency: string): string {
+  try {
+    return new Intl.NumberFormat("en-IN", { style: "currency", currency, maximumFractionDigits: 0 }).format(value);
+  } catch {
+    return currency + " " + value;
+  }
+}
+
+export function costRange(cost: Cost, currency: string): string {
+  if (cost.max === 0) return "Free";
+  if (cost.min === cost.max) return money(cost.max, currency);
+  return money(cost.min, currency) + "–" + money(cost.max, currency);
+}
+
+export function durationLabel(minutes: number): string {
+  if (minutes < 60) return minutes + " min";
+  const hours = Math.floor(minutes / 60);
+  const remaining = minutes % 60;
+  return hours + "h" + (remaining ? " " + remaining + "m" : "");
+}
