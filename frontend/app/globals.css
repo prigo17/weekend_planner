@@ -186,6 +186,15 @@ legend { padding: 0; }
 .choice { margin: 10px 6px 0 0; text-align: left; }
 
 .result-panel { scroll-margin-top: 16px; }
+.revision-feedback {
+  padding: 10px 13px;
+  margin: 16px 16px 0;
+  border: 1px solid #e6c998;
+  border-radius: 9px;
+  background: #fff5e1;
+  color: #6d4919;
+  font-size: 13px;
+}
 .empty-result {
   min-height: 430px;
   padding: 32px;

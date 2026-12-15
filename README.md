@@ -31,11 +31,15 @@ uv run --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
 
 Set the same values as server environment variables on a hosted deployment. Keep real credentials in the ignored environment file or the hosting dashboard.
 
+Set \`REVISION_TOKEN_SECRET\` to a private value of at least 32 bytes on a hosted deployment so revisions can be verified across instances. Generate one with \`openssl rand -hex 32\`. Local runs with an empty value use a process-local signing key, and restarting FastAPI creates a new key.
+
 ## Check the app
 
 - Select **Try Bangalore example**. Check that the result shows named stops, a vegetarian food option, fit explanations and a trace. The itinerary should stay between 10:00 and 14:00 and within the ₹2,000 per-person budget.
 - Change the city to **Udupi** and generate again in key-free mode. Check that the starter plan has time blocks, suggested spending caps, and local search links.
-- Enter a four-hour duration with a 23:00 start. Check that the form shows a field error and preserves your other inputs.
+- Load the Bangalore example again, change the budget to ₹1,500, and select **Revise plan**. Check that the two stops remain and the trace says the planner reused the city context and preferences.
+- Change the available time to **45 minutes** and revise again. Check that the revised itinerary fits the shorter window.
+- Enter a four-hour duration with a 23:00 start. Check that the form shows a field error and preserves the last accepted itinerary and your edits.
 
 Run the API tests, frontend build and type checks from the repository root.
 
@@ -228,5 +232,8 @@ During the two-hour build, verify the full-plan flow and one graceful failure fr
 
 - Include the public URL and verify the assignment example plus a graceful failure in a signed-out browser.
 - Include the GitHub repository or a zip and add the actual local setup and run instructions to this README.
-- Include two to three lines on how AI tools were used during the build.
 - Optionally include a Loom demo under two minutes. [Assignment brief](INSTRUCTIONS.MD)
+
+## AI tool use
+
+Codex helped turn the assignment into the API and UI design, then implemented the planner in separate, tested feature commits. It used API tests and desktop and mobile browser checks to verify the Bangalore example, fallback, and revision flows.

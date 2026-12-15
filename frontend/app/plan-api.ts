@@ -72,13 +72,15 @@ type StarterStep = {
 
 export type StarterOutline = { location: string; currency: string; steps: StarterStep[] };
 export type CityChoice = { label: string; city: string; region?: string; country_code: string };
+export type PlanEdits = Partial<Pick<PlanRequest, "budget" | "start_time" | "available_time">>;
 
 export type PlanResponse = { trace: TraceStep[] } & (
-  | { status: "planned"; plan: Itinerary; mode: "ai" | "fallback" }
-  | { status: "starter_plan"; outline: StarterOutline; reason: "sparse_data" | "lookup_unavailable" }
+  | { status: "planned"; plan: Itinerary; mode: "ai" | "fallback"; revision_token: string }
+  | { status: "starter_plan"; outline: StarterOutline; reason: "sparse_data" | "lookup_unavailable"; revision_token: string }
   | { status: "needs_input"; field: string; question: string; choices?: CityChoice[] }
   | { status: "no_plan"; field: string; message: string; next_step: string }
   | { status: "invalid_input"; message: string; field_errors: Record<string, string> }
+  | { status: "revision_expired"; message: string }
   | { status: "server_error"; message: string }
 );
 
@@ -130,8 +132,11 @@ export function toRequest(form: PlannerForm): PlanRequest {
   };
 }
 
-export async function createPlan(request: PlanRequest): Promise<PlanResponse> {
-  const response = await fetch("/api/plan", {
+async function requestPlan(
+  endpoint: string,
+  request: PlanRequest | { revision_token: string; changes: PlanEdits },
+): Promise<PlanResponse> {
+  const response = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
@@ -140,7 +145,37 @@ export async function createPlan(request: PlanRequest): Promise<PlanResponse> {
   if (!response.headers.get("content-type")?.includes("application/json")) {
     throw new Error("Unexpected planner response");
   }
-  return response.json();
+  const result = await response.json();
+  if (typeof result?.status !== "string" || !Array.isArray(result.trace)) {
+    throw new Error("Unexpected planner response");
+  }
+  return result;
+}
+
+export function createPlan(request: PlanRequest): Promise<PlanResponse> {
+  return requestPlan("/api/plan", request);
+}
+
+export function revisePlan(token: string, changes: PlanEdits): Promise<PlanResponse> {
+  return requestPlan("/api/plan/revise", { revision_token: token, changes });
+}
+
+function comparableDuration(value: string | number): string | number {
+  if (typeof value === "number") return value;
+  const match = value.toLowerCase().match(/^(\d+)\s+(hours?|minutes?)$/);
+  return match ? Number(match[1]) * (match[2].startsWith("hour") ? 60 : 1) : value;
+}
+
+export function revisionEdits(previous: PlanRequest, current: PlanRequest): PlanEdits | null {
+  const { budget, start_time, available_time, ...currentPreferences } = current;
+  const { budget: oldBudget, start_time: oldStart, available_time: oldDuration, ...oldPreferences } = previous;
+  if (JSON.stringify(currentPreferences) !== JSON.stringify(oldPreferences)) return null;
+
+  const changes: PlanEdits = {};
+  if (oldBudget !== budget) changes.budget = budget;
+  if (oldStart !== start_time) changes.start_time = start_time;
+  if (comparableDuration(oldDuration) !== comparableDuration(available_time)) changes.available_time = available_time;
+  return Object.keys(changes).length > 0 ? changes : null;
 }
 
 export function money(value: number, currency: string): string {

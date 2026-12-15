@@ -3,33 +3,58 @@
 import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import PlanResult from "./plan-result";
-import { bangaloreExample, createPlan, emptyForm, toRequest } from "./plan-api";
-import type { CityChoice, PlannerForm, PlanResponse } from "./plan-api";
+import { bangaloreExample, createPlan, emptyForm, revisePlan, revisionEdits, toRequest } from "./plan-api";
+import type { CityChoice, PlannerForm, PlanRequest, PlanResponse } from "./plan-api";
 
 export default function Page() {
   const [form, setForm] = useState<PlannerForm>(emptyForm);
   const [result, setResult] = useState<PlanResponse | null>(null);
+  const [accepted, setAccepted] = useState<{ request: PlanRequest; token: string } | null>(null);
+  const [revisionFeedback, setRevisionFeedback] = useState<PlanResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const [revising, setRevising] = useState(false);
   const [preferQuiet, setPreferQuiet] = useState(false);
   const resultRef = useRef<HTMLElement>(null);
-  const fieldErrors = result?.status === "invalid_input" ? result.field_errors : {};
+  const feedback = revisionFeedback ?? result;
+  const fieldErrors = feedback?.status === "invalid_input" ? feedback.field_errors : {};
+  const canRevise = Boolean(accepted && revisionEdits(accepted.request, toRequest(form)));
 
   function setField<Key extends keyof PlannerForm>(key: Key, value: PlannerForm[Key]) {
     setForm((previous) => ({ ...previous, [key]: value }));
   }
 
-  async function generate(fields: PlannerForm) {
+  async function generate(fields: PlannerForm, fresh = false) {
     if (busy) return;
+    const payload = toRequest(fields);
+    const changes = accepted && !fresh ? revisionEdits(accepted.request, payload) : null;
     setBusy(true);
-    setPreferQuiet(fields.quiet);
+    setRevising(Boolean(changes));
+    setRevisionFeedback(null);
     try {
-      setResult(await createPlan(toRequest(fields)));
+      const response = accepted && changes ? await revisePlan(accepted.token, changes) : await createPlan(payload);
+      if (response.status === "planned" || response.status === "starter_plan") {
+        setResult(response);
+        setAccepted({ request: payload, token: response.revision_token });
+        const quietConstraint = /^(quiet|avoid crowds|avoid crowded places|low crowds|prefer quiet places)$/i;
+        setPreferQuiet(payload.constraints.some((constraint) => quietConstraint.test(constraint)));
+      } else if (changes) {
+        setRevisionFeedback(response);
+        if (response.status === "revision_expired") setAccepted(null);
+      } else {
+        setAccepted(null);
+        setResult(response);
+      }
     } catch {
-      setResult({
+      const error: PlanResponse = {
         status: "server_error",
         message: "The planner service is temporarily unreachable. Try again in a moment.",
         trace: [],
-      });
+      };
+      if (changes) setRevisionFeedback(error);
+      else {
+        setAccepted(null);
+        setResult(error);
+      }
     } finally {
       setBusy(false);
       if (window.matchMedia("(max-width: 760px)").matches) {
@@ -41,7 +66,7 @@ export default function Page() {
 
   function tryExample() {
     setForm(bangaloreExample);
-    void generate(bangaloreExample);
+    void generate(bangaloreExample, true);
   }
 
   function chooseCity(choice: CityChoice) {
@@ -60,11 +85,13 @@ export default function Page() {
   }
 
   function errorFor(key: string) {
-    return fieldErrors[key] && <span className="field-error" id={key + "-error"}>{fieldErrors[key]}</span>;
+    const error = fieldErrors[key] ?? fieldErrors["changes." + key];
+    return error && <span className="field-error" id={key + "-error"}>{error}</span>;
   }
 
   function errorAttributes(key: string) {
-    return { "aria-invalid": Boolean(fieldErrors[key]), "aria-describedby": fieldErrors[key] ? key + "-error" : undefined };
+    const error = fieldErrors[key] ?? fieldErrors["changes." + key];
+    return { "aria-invalid": Boolean(error), "aria-describedby": error ? key + "-error" : undefined };
   }
 
   return (
@@ -148,13 +175,23 @@ export default function Page() {
               </fieldset>
 
               <button className="button primary" type="submit" disabled={busy}>
-                {busy ? "Planning your Saturday…" : "Generate plan"}
+                {busy ? (revising ? "Revising plan…" : "Planning your Saturday…") : (canRevise ? "Revise plan" : "Generate plan")}
                 <span aria-hidden="true">→</span>
               </button>
             </form>
           </section>
 
           <section ref={resultRef} className="panel result-panel" aria-labelledby="result-heading" aria-busy={busy}>
+            {revisionFeedback && (
+              <div className="revision-feedback" role="alert">
+                {"question" in revisionFeedback
+                  ? revisionFeedback.question
+                  : "message" in revisionFeedback
+                    ? revisionFeedback.message
+                    : "Check your edits and try again."}
+                {revisionFeedback.status === "no_plan" && <p>{revisionFeedback.next_step}</p>}
+              </div>
+            )}
             <PlanResult result={result} busy={busy} preferQuiet={preferQuiet} onChooseCity={chooseCity} />
           </section>
         </div>
