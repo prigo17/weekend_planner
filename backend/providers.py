@@ -25,6 +25,7 @@ PLACE_FIELDS = (
     "types",
     "attributions",
 )
+GEOCODE_FIELDS = ("placeId", "types", "addressComponents", "viewport")
 DAY_MINUTES = 24 * 60
 WEEK_MINUTES = 7 * DAY_MINUTES
 SATURDAY = 6 * DAY_MINUTES
@@ -205,7 +206,7 @@ class GoogleMaps:
         data = await self.request(
             "GET",
             "https://geocode.googleapis.com/v4/geocode/address/" + quote(address, safe=""),
-            "results.placeId,results.types,results.addressComponents,results.viewport",
+            ",".join("results." + field for field in GEOCODE_FIELDS),
             params={"regionCode": request.country_code, "languageCode": "en"},
         )
         cities = {}
@@ -213,6 +214,24 @@ class GoogleMaps:
             if city := parse_city(item, request):
                 cities[city.place_id] = city
         return list(cities.values())
+
+    async def city_by_id(self, place_id: str, request: PlanRequest) -> City | None:
+        data = await self.request(
+            "GET",
+            "https://geocode.googleapis.com/v4/geocode/places/" + quote(place_id, safe=""),
+            ",".join(GEOCODE_FIELDS),
+            params={"languageCode": "en"},
+        )
+        return parse_city(data, request)
+
+    async def details(self, place_id: str, category: Category, currency: str) -> Place | None:
+        data = await self.request(
+            "GET",
+            "https://places.googleapis.com/v1/places/" + quote(place_id, safe=""),
+            ",".join(PLACE_FIELDS),
+            params={"languageCode": "en"},
+        )
+        return parse_place(data, category, currency)
 
     async def search(
         self, city: City, category: Category, query: str, currency: str, anchor: Place | None = None

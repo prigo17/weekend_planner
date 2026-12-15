@@ -56,6 +56,7 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.search_fails = False
         self.model_times_out = False
         self.costs_unknown = False
+        self.details_missing = False
         self.cities = [city_data()]
         upstream = AsyncClient(transport=MockTransport(self.provider_response))
         self.addAsyncCleanup(upstream.aclose)
@@ -85,10 +86,16 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
                     }],
                 })
             case "geocode.googleapis.com":
+                if "/v4/geocode/places/" in request.url.path:
+                    return Response(200, json=self.cities[0])
                 return Response(200, json={"results": self.cities})
             case "places.googleapis.com":
                 if self.search_fails:
                     return Response(503)
+                if request.method == "GET":
+                    if self.details_missing:
+                        return Response(404)
+                    return Response(200, json=place_data(food=request.url.path.endswith("sample-cafe")))
                 is_food = "vegetarian" in json.loads(request.content)["textQuery"]
                 candidate = place_data(food=is_food)
                 if self.costs_unknown:
@@ -157,6 +164,36 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "needs_input")
         self.assertEqual(len(result["choices"]), 2)
         self.assertFalse(any(call.url.host == "places.googleapis.com" for call in self.calls))
+
+    async def test_budget_revision_refreshes_stops_by_id_without_model_or_text_search(self):
+        original = await self.plan()
+        self.calls.clear()
+        response = await self.client.post(
+            "/api/plan/revise", json={"revision_token": original["revision_token"], "changes": {"budget": 1500}}
+        )
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(result["plan"]["stops"], original["plan"]["stops"])
+        self.assertFalse(any(call.url.host == "api.openai.com" for call in self.calls))
+        self.assertFalse(any(call.url.path.endswith(":searchText") for call in self.calls))
+        details = [call.url.path for call in self.calls if call.url.host == "places.googleapis.com"]
+        self.assertCountEqual(details, ["/v1/places/sample-park", "/v1/places/sample-cafe"])
+        self.assertTrue(any(call.url.path.endswith("/places/pune-city") for call in self.calls))
+
+    async def test_missing_saved_stops_trigger_at_most_one_replacement_search(self):
+        original = await self.plan()
+        self.details_missing = True
+        self.calls.clear()
+        response = await self.client.post(
+            "/api/plan/revise", json={"revision_token": original["revision_token"], "changes": {"budget": 1500}}
+        )
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(len(result["plan"]["stops"]), 1)
+        self.assertEqual(sum(call.url.path.endswith(":searchText") for call in self.calls), 1)
+        self.assertFalse(any(call.url.host == "api.openai.com" for call in self.calls))
 
 
 class OpeningHoursTests(unittest.TestCase):

@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 Category = Literal["park", "museum", "books", "music", "market", "food"]
 Source = Literal["demo", "google"]
+PlanMode = Literal["ai", "fallback"]
+StarterReason = Literal["sparse_data", "lookup_unavailable"]
 ShortText = Annotated[str, Field(min_length=1, max_length=100)]
 Budget = Annotated[int, Field(strict=True, ge=0, le=9_007_199_254_740_991)]
 
@@ -201,14 +203,14 @@ class Result(BaseModel):
 class Planned(Result):
     status: Literal["planned"] = "planned"
     plan: Itinerary
-    mode: Literal["ai", "fallback"]
+    mode: PlanMode
     revision_token: str | None = None
 
 
 class StarterPlan(Result):
     status: Literal["starter_plan"] = "starter_plan"
     outline: StarterOutline
-    reason: Literal["sparse_data", "lookup_unavailable"]
+    reason: StarterReason
     revision_token: str | None = None
 
 

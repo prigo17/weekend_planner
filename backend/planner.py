@@ -1,6 +1,7 @@
 import asyncio
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from itertools import permutations
 from math import asin, ceil, cos, radians, sin, sqrt
 
@@ -16,11 +17,13 @@ from models import (
     NeedsInput,
     NoPlan,
     Place,
+    PlanMode,
     Planned,
     PlanRequest,
     PlanResult,
     StarterOutline,
     StarterPlan,
+    StarterReason,
     StarterStep,
     Stop,
     SuggestedPlace,
@@ -49,6 +52,15 @@ SEARCH_TERMS = {
 VEGETARIAN = {"vegetarian", "veg", "vegetarian food", "vegetarian options"}
 QUIET = {"avoid crowded places", "avoid crowds", "prefer quiet places", "low crowds", "quiet"}
 WalkTime = Callable[[Place, Place], int | None]
+
+
+@dataclass(frozen=True)
+class PlanningRun:
+    result: PlanResult
+    intent: Intent | None = None
+    mode: PlanMode = "fallback"
+    city: City | None = None
+    candidates: tuple[Place, ...] = ()
 
 
 def add_trace(trace: list[TraceStep], step: str, summary: str, status="ok") -> None:
@@ -163,7 +175,11 @@ def rank_schedule(visits: list[Visit], request: PlanRequest, intent: Intent) -> 
 
 
 def choose_visits(
-    places: list[Place], request: PlanRequest, intent: Intent, walk: WalkTime
+    places: list[Place],
+    request: PlanRequest,
+    intent: Intent,
+    walk: WalkTime,
+    preferred: tuple[str, ...] = (),
 ) -> list[Visit]:
     best: list[Visit] = []
     best_rank = None
@@ -175,6 +191,10 @@ def choose_visits(
             visits = schedule(combination, request, walk)
             if visits:
                 rank = rank_schedule(visits, request, intent)
+                if preferred:
+                    retained = tuple(place.place_id for place in combination if place.place_id in preferred)
+                    same_order = retained == tuple(place_id for place_id in preferred if place_id in retained)
+                    rank = (len(retained), same_order, *rank)
                 if best_rank is None or rank > best_rank:
                     best, best_rank = visits, rank
     return best
@@ -242,7 +262,7 @@ def starter_plan(
     request: PlanRequest,
     intent: Intent,
     trace: list[TraceStep],
-    reason="lookup_unavailable",
+    reason: StarterReason = "lookup_unavailable",
     city: City | None = None,
     suggestions: tuple[Place, ...] = (),
 ) -> StarterPlan:
@@ -327,7 +347,7 @@ def show_no_plan(
     return NoPlan(field=field, message=message, next_step=next_step, trace=trace)
 
 
-async def interpret_preferences(request: PlanRequest, providers: Providers) -> tuple[Intent, str]:
+async def interpret_preferences(request: PlanRequest, providers: Providers) -> tuple[Intent, PlanMode]:
     if providers.ai:
         try:
             return await providers.ai.interpret(request), "ai"
@@ -410,6 +430,7 @@ async def verify_live_visits(
     intent: Intent,
     maps: GoogleMaps,
     trace: list[TraceStep],
+    preferred: tuple[str, ...] = (),
 ) -> list[Visit]:
     if len(visits) <= 1:
         return visits
@@ -430,23 +451,24 @@ async def verify_live_visits(
     def confirmed_walk(previous: Place, following: Place) -> int | None:
         return confirmed.get((previous.place_id, following.place_id))
 
-    return choose_visits(eligible, request, intent, confirmed_walk)
+    return choose_visits(eligible, request, intent, confirmed_walk, preferred)
 
 
 async def build_plan(
     request: PlanRequest,
     intent: Intent,
-    mode: str,
+    mode: PlanMode,
     city: City,
     places: list[Place],
     trace: list[TraceStep],
     maps: GoogleMaps | None = None,
     lookup_failed: bool = False,
+    preferred: tuple[str, ...] = (),
 ) -> PlanResult:
     documented, eligible = candidates_for(places, request)
-    visits = choose_visits(eligible, request, intent, shortlist_walk)
+    visits = choose_visits(eligible, request, intent, shortlist_walk, preferred)
     if maps:
-        visits = await verify_live_visits(visits, eligible, request, intent, maps, trace)
+        visits = await verify_live_visits(visits, eligible, request, intent, maps, trace, preferred)
     if visits:
         add_trace(trace, "build_itinerary", f"Checked hours, estimated costs and walking time for {len(visits)} stops.")
         return Planned(plan=render_itinerary(visits, city, request, intent), mode=mode, trace=trace)
@@ -457,21 +479,22 @@ async def build_plan(
 
 
 async def demo_plan(
-    request: PlanRequest, intent: Intent, mode: str, city: City, trace: list[TraceStep]
-) -> PlanResult:
+    request: PlanRequest, intent: Intent, mode: PlanMode, city: City, trace: list[TraceStep]
+) -> PlanningRun:
     add_trace(trace, "resolve_demo_city", f"Resolved {city.label} using the demo catalogue.")
     activities = [place for place in DEMO_PLACES if place.category != "food"]
     food = [place for place in DEMO_PLACES if place.category == "food"]
     add_trace(trace, "find_activities", f"Found {len(activities)} activity in the Bengaluru demo catalogue.")
     add_trace(trace, "find_food", f"Found {len(food)} food stop in the Bengaluru demo catalogue.")
-    return await build_plan(request, intent, mode, city, activities + food, trace)
+    result = await build_plan(request, intent, mode, city, activities + food, trace)
+    return PlanningRun(result, intent, mode, city, DEMO_PLACES)
 
 
-async def generate_plan(request: PlanRequest, providers: Providers) -> PlanResult:
+async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningRun:
     trace: list[TraceStep] = []
     add_trace(trace, "parse_user_preferences", f"Read a {request.available_time}-minute Saturday window.")
     if clarification := validate_constraints(request, trace):
-        return clarification
+        return PlanningRun(clarification)
 
     (intent, mode), cities = await asyncio.gather(
         interpret_preferences(request, providers),
@@ -484,13 +507,13 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanResul
         add_trace(trace, "resolve_city", "Live city lookup is unavailable for this request.", "warning")
         if demo:
             return await demo_plan(request, intent, mode, demo, trace)
-        return starter_plan(request, intent, trace)
+        return PlanningRun(starter_plan(request, intent, trace), intent, mode)
 
     if len(cities) != 1:
         add_trace(trace, "resolve_city", "City lookup needs a more specific location.", "warning")
         if not cities and demo:
             return await demo_plan(request, intent, mode, demo, trace)
-        return NeedsInput(
+        clarification = NeedsInput(
             field="city",
             question="Which city did you mean? Choose a match or add a state or region.",
             choices=[
@@ -499,6 +522,7 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanResul
             ] or None,
             trace=trace,
         )
+        return PlanningRun(clarification)
 
     city = cities[0]
     assert providers.maps is not None
@@ -507,4 +531,4 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanResul
     result = await build_plan(request, intent, mode, city, places, trace, providers.maps, lookup_failed)
     if result.status == "starter_plan" and demo:
         return await demo_plan(request, intent, mode, demo, trace)
-    return result
+    return PlanningRun(result, intent, mode, city, tuple(places))
