@@ -85,6 +85,11 @@ class Intent(BaseModel):
     )
 
 
+class Attribution(BaseModel):
+    name: str
+    url: str | None = None
+
+
 @dataclass(frozen=True)
 class City:
     place_id: str
@@ -114,7 +119,7 @@ class Place:
     vegetarian: bool | None = None
     location: tuple[float, float] | None = None
     source_url: str | None = None
-    attributions: tuple[str, ...] = ()
+    attributions: tuple[Attribution, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,7 +158,7 @@ class Stop(BaseModel):
     estimated_cost: MoneyRange
     why_it_fits: str
     source_url: str | None = None
-    attributions: tuple[str, ...] = ()
+    attributions: tuple[Attribution, ...] = ()
 
 
 class Itinerary(BaseModel):
@@ -166,6 +171,12 @@ class Itinerary(BaseModel):
     trade_off: str | None = None
 
 
+class SuggestedPlace(BaseModel):
+    name: str
+    maps_url: str
+    attributions: tuple[Attribution, ...] = ()
+
+
 class StarterStep(BaseModel):
     activity: str
     start_time: str
@@ -174,6 +185,7 @@ class StarterStep(BaseModel):
     search_url: str
     why_it_fits: str
     checks: list[str]
+    suggested_place: SuggestedPlace | None = None
 
 
 class StarterOutline(BaseModel):

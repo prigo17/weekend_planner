@@ -15,10 +15,21 @@ uv run uvicorn main:app --host 127.0.0.1 --port 8000
 ```sh
 cd frontend
 npm ci
-npm run dev
+npm run dev -- --hostname 127.0.0.1
 ```
 
-Open [the local planner](http://localhost:3000). The key-free demo uses a small, labelled Bengaluru catalogue. The Next.js dev server forwards planner API requests to FastAPI on port 8000.
+Open [the local planner](http://127.0.0.1:3000). The key-free demo uses a small, labelled Bengaluru catalogue. The Next.js dev server forwards planner API requests to FastAPI on port 8000.
+
+### Enable live providers
+
+Copy \`backend/.env.example\` to \`backend/.env\` to configure the optional server-side credentials. A Google Maps key with Geocoding v4, Places API (New) and Routes API enabled supplies live city, place and walking data. An OpenAI key enables model-based preference interpretation. The built-in rules and starter fallback cover provider errors.
+
+\`\`\`sh
+cd backend
+uv run --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
+\`\`\`
+
+Set the same values as server environment variables on a hosted deployment. Keep real credentials in the ignored environment file or the hosting dashboard.
 
 ## Check the app
 

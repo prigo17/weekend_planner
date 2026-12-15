@@ -1,11 +1,13 @@
 import logging
+from typing import Annotated
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from models import PlanRequest, PlanResult
 from planner import generate_plan
+from providers import Providers, request_providers
 
 
 logger = logging.getLogger(__name__)
@@ -46,5 +48,5 @@ async def unexpected_error(_request: Request, error: Exception) -> JSONResponse:
 
 
 @app.post("/api/plan", response_model=PlanResult, response_model_exclude_none=True)
-async def plan(request: PlanRequest) -> PlanResult:
-    return await generate_plan(request)
+async def plan(request: PlanRequest, providers: Annotated[Providers, Depends(request_providers)]) -> PlanResult:
+    return await generate_plan(request, providers)

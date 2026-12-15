@@ -4,6 +4,7 @@ from httpx import ASGITransport, AsyncClient
 
 from main import app
 from models import clock_minutes
+from providers import Providers, request_providers
 
 
 BANGALORE_EXAMPLE = {
@@ -18,6 +19,8 @@ BANGALORE_EXAMPLE = {
 
 class FullPlanTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        app.dependency_overrides[request_providers] = lambda: Providers()
+        self.addCleanup(app.dependency_overrides.pop, request_providers)
         self.client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
         self.addAsyncCleanup(self.client.aclose)
 

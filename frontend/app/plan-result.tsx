@@ -1,5 +1,5 @@
 import { costRange, durationLabel, money } from "./plan-api";
-import type { CityChoice, Itinerary, PlanResponse, StarterOutline, TraceStep } from "./plan-api";
+import type { Attribution, CityChoice, Itinerary, PlanResponse, StarterOutline, TraceStep } from "./plan-api";
 
 function Trace({ steps }: { steps: TraceStep[] }) {
   if (steps.length === 0) return null;
@@ -18,6 +18,18 @@ function Trace({ steps }: { steps: TraceStep[] }) {
         ))}
       </ol>
     </details>
+  );
+}
+
+function SourceCredits({ providers }: { providers: Attribution[] }) {
+  if (providers.length === 0) return null;
+  return (
+    <div className="stop-links">
+      {providers.map((provider) => provider.url
+        ? <a key={provider.name} href={provider.url} target="_blank" rel="noreferrer">{provider.name} ↗</a>
+        : <span key={provider.name}>{provider.name}</span>
+      )}
+    </div>
   );
 }
 
@@ -54,7 +66,7 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
               <a href={stop.maps_url} target="_blank" rel="noreferrer">Open in Maps ↗</a>
               {stop.source_url && <a href={stop.source_url} target="_blank" rel="noreferrer">Place details ↗</a>}
             </div>
-            {stop.attributions.length > 0 && <p className="address">{stop.attributions.join(" · ")}</p>}
+            <SourceCredits providers={stop.attributions} />
           </li>
         ))}
       </ol>
@@ -88,7 +100,13 @@ function StarterCard({ outline, reason }: { outline: StarterOutline; reason: "sp
             <h3>{step.activity}</h3>
             <p>{step.why_it_fits}</p>
             <ul className="checks">{step.checks.map((check) => <li key={check}>{check}</li>)}</ul>
-            <a href={step.search_url} target="_blank" rel="noreferrer">Search nearby ↗</a>
+            <div className="stop-links">
+              <a href={step.search_url} target="_blank" rel="noreferrer">Search nearby ↗</a>
+              {step.suggested_place && (
+                <a href={step.suggested_place.maps_url} target="_blank" rel="noreferrer">{step.suggested_place.name} on Google Maps ↗</a>
+              )}
+            </div>
+            {step.suggested_place && <SourceCredits providers={step.suggested_place.attributions} />}
           </li>
         ))}
       </ol>

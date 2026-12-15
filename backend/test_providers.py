@@ -1,0 +1,174 @@
+import json
+import unittest
+
+from httpx import ASGITransport, AsyncClient, MockTransport, ReadTimeout, Request, Response
+
+from main import app
+from providers import GoogleMaps, OpenAIIntent, Providers, request_providers, saturday_hours
+from test_planner import BANGALORE_EXAMPLE
+
+
+PUNE_REQUEST = {**BANGALORE_EXAMPLE, "city": "Pune", "interests": ["food", "walks"]}
+
+
+def city_data(place_id="pune-city", region="Maharashtra"):
+    return {
+        "placeId": place_id,
+        "types": ["locality", "political"],
+        "addressComponents": [
+            {"types": ["locality"], "longText": "Pune"},
+            {"types": ["administrative_area_level_1"], "longText": region},
+            {"types": ["country"], "shortText": "IN", "longText": "India"},
+        ],
+        "viewport": {
+            "low": {"latitude": 18.40, "longitude": 73.75},
+            "high": {"latitude": 18.60, "longitude": 73.95},
+        },
+    }
+
+
+def place_data(food=False):
+    place = {
+        "id": "sample-cafe" if food else "sample-park",
+        "displayName": {"text": "Example Café" if food else "Example Garden"},
+        "formattedAddress": "Central Pune, Maharashtra",
+        "location": {"latitude": 18.524 if food else 18.52, "longitude": 73.85},
+        "businessStatus": "OPERATIONAL",
+        "regularOpeningHours": {
+            "periods": [{"open": {"day": 6, "hour": 8}, "close": {"day": 6, "hour": 18}}]
+        },
+    }
+    if food:
+        place["servesVegetarianFood"] = True
+        place["priceRange"] = {
+            "startPrice": {"currencyCode": "INR", "units": "120"},
+            "endPrice": {"currencyCode": "INR", "units": "280"},
+        }
+    else:
+        place["priceLevel"] = "PRICE_LEVEL_FREE"
+    return place
+
+
+class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.calls: list[Request] = []
+        self.routing_fails = False
+        self.search_fails = False
+        self.model_times_out = False
+        self.costs_unknown = False
+        self.cities = [city_data()]
+        upstream = AsyncClient(transport=MockTransport(self.provider_response))
+        self.addAsyncCleanup(upstream.aclose)
+        self.providers = Providers(
+            maps=GoogleMaps(upstream, "maps-test-placeholder"),
+            ai=OpenAIIntent(upstream, "ai-test-placeholder", "test-model"),
+        )
+        app.dependency_overrides[request_providers] = lambda: self.providers
+        self.addCleanup(app.dependency_overrides.pop, request_providers)
+        self.client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+        self.addAsyncCleanup(self.client.aclose)
+
+    def provider_response(self, request: Request) -> Response:
+        self.calls.append(request)
+        match request.url.host:
+            case "api.openai.com":
+                if self.model_times_out:
+                    raise ReadTimeout("simulated timeout", request=request)
+                return Response(200, json={
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "content": [{
+                            "type": "output_text",
+                            "text": json.dumps({"pace": "gentle", "activities": ["park"]}),
+                        }],
+                    }],
+                })
+            case "geocode.googleapis.com":
+                return Response(200, json={"results": self.cities})
+            case "places.googleapis.com":
+                if self.search_fails:
+                    return Response(503)
+                is_food = "vegetarian" in json.loads(request.content)["textQuery"]
+                candidate = place_data(food=is_food)
+                if self.costs_unknown:
+                    candidate.pop("priceLevel", None)
+                    candidate.get("priceRange", {}).pop("endPrice", None)
+                return Response(200, json={"places": [candidate]})
+            case "routes.googleapis.com":
+                if self.routing_fails:
+                    return Response(503)
+                return Response(200, json={"routes": [{"duration": "600s", "distanceMeters": 550}]})
+            case _:
+                raise AssertionError(f"Unexpected provider host {request.url.host}")
+
+    async def plan(self):
+        response = await self.client.post("/api/plan", json=PUNE_REQUEST)
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    async def test_live_plan_uses_verified_vegetarian_food_and_walking_time(self):
+        result = await self.plan()
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(result["mode"], "ai")
+        plan = result["plan"]
+        self.assertEqual(plan["source"], "google")
+        self.assertEqual(plan["city"]["name"], "Pune")
+        self.assertEqual([stop["place_id"] for stop in plan["stops"]], ["sample-park", "sample-cafe"])
+        self.assertEqual(plan["stops"][1]["walking_minutes_from_previous"], 10)
+        self.assertEqual(plan["estimated_cost"]["max"], 280)
+        lookups = [call for call in self.calls if call.url.host == "places.googleapis.com"]
+        self.assertEqual(len(lookups), 2)
+        self.assertIn("servesVegetarianFood", lookups[1].headers["X-Goog-FieldMask"])
+        self.assertIn("locationRestriction", json.loads(lookups[1].content))
+        model_call = next(call for call in self.calls if call.url.host == "api.openai.com")
+        self.assertFalse(json.loads(model_call.content)["store"])
+
+    async def test_model_timeout_still_produces_a_named_plan(self):
+        self.model_times_out = True
+        result = await self.plan()
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(result["mode"], "fallback")
+
+    async def test_failed_walking_route_still_produces_a_valid_single_stop(self):
+        self.routing_fails = True
+        result = await self.plan()
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(len(result["plan"]["stops"]), 1)
+        self.assertTrue(any(step["step"] == "check_walking_routes" and step["status"] == "warning" for step in result["trace"]))
+
+    async def test_unbounded_prices_get_a_starter_outline_with_listing_link(self):
+        self.costs_unknown = True
+        result = await self.plan()
+        self.assertEqual(result["status"], "starter_plan")
+        self.assertEqual(result["reason"], "sparse_data")
+        self.assertEqual(result["outline"]["steps"][0]["suggested_place"]["name"], "Example Garden")
+
+    async def test_places_outage_gets_a_starter_outline(self):
+        self.search_fails = True
+        result = await self.plan()
+        self.assertEqual(result["status"], "starter_plan")
+        self.assertEqual(result["reason"], "lookup_unavailable")
+        self.assertIn("Pune", result["outline"]["location"])
+
+    async def test_ambiguous_city_offers_choices_before_searching(self):
+        self.cities.append(city_data(place_id="other-city", region="Example region"))
+        result = await self.plan()
+        self.assertEqual(result["status"], "needs_input")
+        self.assertEqual(len(result["choices"]), 2)
+        self.assertFalse(any(call.url.host == "places.googleapis.com" for call in self.calls))
+
+
+class OpeningHoursTests(unittest.TestCase):
+    def test_overnight_hours_are_clipped_to_local_saturday(self):
+        hours = {
+            "periods": [
+                {"open": {"day": 5, "hour": 20}, "close": {"day": 6, "hour": 2}},
+                {"open": {"day": 6, "hour": 20}, "close": {"day": 0, "hour": 2}},
+            ]
+        }
+        self.assertEqual(saturday_hours(hours), ((0, 120), (1200, 1440)))
+
+    def test_always_open_is_distinct_from_missing_hours(self):
+        self.assertIsNone(saturday_hours(None))
+        self.assertEqual(saturday_hours({"periods": [{"open": {"day": 0, "hour": 0}}]}), ((0, 1440),))

@@ -1,10 +1,14 @@
+import asyncio
 import re
 from collections.abc import Callable
 from itertools import permutations
+from math import asin, ceil, cos, radians, sin, sqrt
 
 from catalog import DEMO_PLACES, demo_city_for, demo_walk, maps_search
 from models import (
+    Category,
     City,
+    CityChoice,
     CityView,
     Intent,
     Itinerary,
@@ -19,10 +23,12 @@ from models import (
     StarterPlan,
     StarterStep,
     Stop,
+    SuggestedPlace,
     TraceStep,
     Visit,
     clock,
 )
+from providers import GoogleMaps, Providers, ProviderUnavailable
 
 
 ACTIVITY_TERMS = {
@@ -216,7 +222,7 @@ def render_itinerary(
     missed = set(interest_categories(request)) - matched
     trade_off = None
     if missed:
-        priorities = ", ".join(visit.place.category.replace("park", "walking") for visit in visits)
+        priorities = " and ".join(visit.place.category.replace("park", "walking") for visit in visits)
         trade_off = f"This route prioritises {priorities} for the available budget and time."
     return Itinerary(
         city=CityView(name=city.name, region=city.region, country_code=city.country_code),
@@ -238,6 +244,7 @@ def starter_plan(
     trace: list[TraceStep],
     reason="lookup_unavailable",
     city: City | None = None,
+    suggestions: tuple[Place, ...] = (),
 ) -> StarterPlan:
     location = city.label if city else ", ".join(
         part for part in (request.city, request.region, request.country_code) if part
@@ -247,6 +254,7 @@ def starter_plan(
     activity_minutes = min(60, request.available_time - 45) if include_food else min(60, request.available_time)
     activity_cap = 0 if category == "park" else request.budget // 3
     activity_end = request.start + activity_minutes
+    activity_suggestion = next((place for place in suggestions if place.category == category), None)
     steps = [
         StarterStep(
             activity=f"Browse {SEARCH_TERMS[category]} nearby",
@@ -256,6 +264,7 @@ def starter_plan(
             search_url=maps_search(f"{SEARCH_TERMS[category]} in {location}"),
             why_it_fits="An easy first stop gives you room to choose what feels right on the day.",
             checks=["Confirm Saturday opening hours.", f"Pick a stop within the {request.currency} {activity_cap} cap."],
+            suggested_place=suggested_place(activity_suggestion),
         ),
     ]
     if include_food:
@@ -263,6 +272,13 @@ def starter_plan(
         food_query = "vegetarian cafés and restaurants" if vegetarian else "cafés and restaurants"
         meal_start = activity_end + 15
         meal_cap = min(request.budget - activity_cap, request.budget // 2)
+        food_suggestion = next(
+            (
+                place for place in suggestions
+                if place.category == "food" and (not vegetarian or place.vegetarian is not False)
+            ),
+            None,
+        )
         steps.append(
             StarterStep(
                 activity="Pick a nearby meal stop",
@@ -275,6 +291,7 @@ def starter_plan(
                     "Confirm the menu has vegetarian options." if vegetarian else "Check the menu before going.",
                     f"Confirm walking time and a meal within the {request.currency} {meal_cap} cap.",
                 ],
+                suggested_place=suggested_place(food_suggestion),
             )
         )
     add_trace(trace, "build_starter_plan", "Prepared time blocks and suggested spending caps.", "warning")
@@ -283,6 +300,12 @@ def starter_plan(
         reason=reason,
         trace=trace,
     )
+
+
+def suggested_place(place: Place | None) -> SuggestedPlace | None:
+    if place:
+        return SuggestedPlace(name=place.name, maps_url=place.maps_url, attributions=place.attributions)
+    return None
 
 
 def show_no_plan(
@@ -304,31 +327,184 @@ def show_no_plan(
     return NoPlan(field=field, message=message, next_step=next_step, trace=trace)
 
 
-async def generate_plan(request: PlanRequest) -> PlanResult:
+async def interpret_preferences(request: PlanRequest, providers: Providers) -> tuple[Intent, str]:
+    if providers.ai:
+        try:
+            return await providers.ai.interpret(request), "ai"
+        except ProviderUnavailable:
+            pass
+    return rules_intent(request), "fallback"
+
+
+async def resolve_city(request: PlanRequest, providers: Providers) -> list[City] | None:
+    if providers.maps:
+        try:
+            return await providers.maps.cities(request)
+        except ProviderUnavailable:
+            pass
+    return None
+
+
+async def search_places(
+    maps: GoogleMaps, city: City, category: Category, query: str, currency: str, anchor: Place | None = None
+) -> list[Place] | None:
+    try:
+        return await maps.search(city, category, query, currency, anchor)
+    except ProviderUnavailable:
+        return None
+
+
+async def live_candidates(
+    maps: GoogleMaps, city: City, request: PlanRequest, intent: Intent, trace: list[TraceStep]
+) -> tuple[list[Place], bool]:
+    currency = request.currency or "INR"
+    categories = list(dict.fromkeys(intent.activities))
+    batches = await asyncio.gather(
+        *(search_places(maps, city, category, SEARCH_TERMS[category], currency) for category in categories)
+    )
+    activities = [place for batch in batches if batch for place in batch]
+    activities_failed = any(batch is None for batch in batches)
+    activity_summary = f"Found {len(activities)} activity listings in {city.name}."
+    if activities_failed:
+        activity_summary += " One or more activity searches were unavailable."
+    add_trace(trace, "find_activities", activity_summary, "warning" if activities_failed else "ok")
+    food = []
+    food_failed = False
+    if request.budget > 0 and (request.available_time >= 90 or "food" in interest_categories(request)):
+        query = "vegetarian restaurants" if normalized_constraints(request) & VEGETARIAN else "cafés and restaurants"
+        _, eligible_activities = candidates_for(activities, request)
+        anchor = next((place for place in eligible_activities + activities if place.location), None)
+        food = await search_places(maps, city, "food", query, currency, anchor)
+        food_failed = food is None
+        summary = "The food search was unavailable." if food_failed else f"Found {len(food)} food listings."
+        add_trace(trace, "find_food", summary, "warning" if food_failed else "ok")
+    unique = {place.place_id: place for place in activities + (food or [])}
+    return list(unique.values()), activities_failed or food_failed
+
+
+def shortlist_walk(previous: Place, following: Place) -> int | None:
+    if previous.source == following.source == "demo":
+        return demo_walk(previous, following)
+    if previous.location is None or following.location is None:
+        return None
+    lat1, lon1 = map(radians, previous.location)
+    lat2, lon2 = map(radians, following.location)
+    haversine = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
+    metres = 12_742_000 * asin(sqrt(min(1, haversine)))
+    if metres <= 1000:
+        return ceil(metres / 60) + 5
+    return None
+
+
+async def check_walk(maps: GoogleMaps, previous: Place, following: Place) -> int | None:
+    try:
+        return await maps.walk(previous, following)
+    except ProviderUnavailable:
+        return None
+
+
+async def verify_live_visits(
+    visits: list[Visit],
+    eligible: list[Place],
+    request: PlanRequest,
+    intent: Intent,
+    maps: GoogleMaps,
+    trace: list[TraceStep],
+) -> list[Visit]:
+    if len(visits) <= 1:
+        return visits
+    pairs = [(a.place, b.place) for a, b in zip(visits, visits[1:])]
+    durations = await asyncio.gather(*(check_walk(maps, a, b) for a, b in pairs))
+    confirmed = {
+        (a.place_id, b.place_id): duration
+        for (a, b), duration in zip(pairs, durations)
+        if duration is not None
+    }
+    add_trace(
+        trace,
+        "check_walking_routes",
+        f"Confirmed {len(confirmed)} of {len(pairs)} walking legs.",
+        "ok" if len(confirmed) == len(pairs) else "warning",
+    )
+
+    def confirmed_walk(previous: Place, following: Place) -> int | None:
+        return confirmed.get((previous.place_id, following.place_id))
+
+    return choose_visits(eligible, request, intent, confirmed_walk)
+
+
+async def build_plan(
+    request: PlanRequest,
+    intent: Intent,
+    mode: str,
+    city: City,
+    places: list[Place],
+    trace: list[TraceStep],
+    maps: GoogleMaps | None = None,
+    lookup_failed: bool = False,
+) -> PlanResult:
+    documented, eligible = candidates_for(places, request)
+    visits = choose_visits(eligible, request, intent, shortlist_walk)
+    if maps:
+        visits = await verify_live_visits(visits, eligible, request, intent, maps, trace)
+    if visits:
+        add_trace(trace, "build_itinerary", f"Checked hours, estimated costs and walking time for {len(visits)} stops.")
+        return Planned(plan=render_itinerary(visits, city, request, intent), mode=mode, trace=trace)
+    if lookup_failed or not places or len(documented) < len(places):
+        reason = "lookup_unavailable" if lookup_failed else "sparse_data"
+        return starter_plan(request, intent, trace, reason, city, tuple(places))
+    return show_no_plan(request, documented, eligible, trace)
+
+
+async def demo_plan(
+    request: PlanRequest, intent: Intent, mode: str, city: City, trace: list[TraceStep]
+) -> PlanResult:
+    add_trace(trace, "resolve_demo_city", f"Resolved {city.label} using the demo catalogue.")
+    activities = [place for place in DEMO_PLACES if place.category != "food"]
+    food = [place for place in DEMO_PLACES if place.category == "food"]
+    add_trace(trace, "find_activities", f"Found {len(activities)} activity in the Bengaluru demo catalogue.")
+    add_trace(trace, "find_food", f"Found {len(food)} food stop in the Bengaluru demo catalogue.")
+    return await build_plan(request, intent, mode, city, activities + food, trace)
+
+
+async def generate_plan(request: PlanRequest, providers: Providers) -> PlanResult:
     trace: list[TraceStep] = []
     add_trace(trace, "parse_user_preferences", f"Read a {request.available_time}-minute Saturday window.")
     if clarification := validate_constraints(request, trace):
         return clarification
 
-    intent = rules_intent(request)
-    add_trace(trace, "interpret_preferences", f"Used the built-in rules to select a {intent.pace} pace.", "warning")
-    city = demo_city_for(request)
-    if city is None:
+    (intent, mode), cities = await asyncio.gather(
+        interpret_preferences(request, providers),
+        resolve_city(request, providers),
+    )
+    method = "the model" if mode == "ai" else "the built-in rules"
+    add_trace(trace, "interpret_preferences", f"Used {method} to select a {intent.pace} pace.", "ok" if mode == "ai" else "warning")
+    demo = demo_city_for(request)
+    if cities is None:
         add_trace(trace, "resolve_city", "Live city lookup is unavailable for this request.", "warning")
+        if demo:
+            return await demo_plan(request, intent, mode, demo, trace)
         return starter_plan(request, intent, trace)
 
-    add_trace(trace, "resolve_city", f"Resolved {city.label} using the demo catalogue.")
-    activities = [place for place in DEMO_PLACES if place.category != "food"]
-    food = [place for place in DEMO_PLACES if place.category == "food"]
-    add_trace(trace, "find_activities", f"Found {len(activities)} activity in the Bengaluru demo catalogue.")
-    add_trace(trace, "find_food", f"Found {len(food)} food stop in the Bengaluru demo catalogue.")
+    if len(cities) != 1:
+        add_trace(trace, "resolve_city", "City lookup needs a more specific location.", "warning")
+        if not cities and demo:
+            return await demo_plan(request, intent, mode, demo, trace)
+        return NeedsInput(
+            field="city",
+            question="Which city did you mean? Choose a match or add a state or region.",
+            choices=[
+                CityChoice(label=city.label, city=city.name, region=city.region, country_code=city.country_code)
+                for city in cities[:5]
+            ] or None,
+            trace=trace,
+        )
 
-    places = activities + food
-    documented, eligible = candidates_for(places, request)
-    visits = choose_visits(eligible, request, intent, demo_walk)
-    if visits:
-        add_trace(trace, "build_itinerary", f"Checked hours, estimated costs and walking time for {len(visits)} stops.")
-        return Planned(plan=render_itinerary(visits, city, request, intent), mode="fallback", trace=trace)
-    if len(documented) < len(places):
-        return starter_plan(request, intent, trace, reason="sparse_data", city=city)
-    return show_no_plan(request, documented, eligible, trace)
+    city = cities[0]
+    assert providers.maps is not None
+    add_trace(trace, "resolve_city", f"Resolved {city.label} with live city lookup.")
+    places, lookup_failed = await live_candidates(providers.maps, city, request, intent, trace)
+    result = await build_plan(request, intent, mode, city, places, trace, providers.maps, lookup_failed)
+    if result.status == "starter_plan" and demo:
+        return await demo_plan(request, intent, mode, demo, trace)
+    return result

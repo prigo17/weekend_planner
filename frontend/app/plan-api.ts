@@ -33,6 +33,7 @@ export type TraceStep = {
 };
 
 type Cost = { min: number; max: number };
+export type Attribution = { name: string; url?: string };
 export type Stop = {
   place_id: string;
   name: string;
@@ -44,7 +45,7 @@ export type Stop = {
   estimated_cost: Cost;
   why_it_fits: string;
   source_url?: string;
-  attributions: string[];
+  attributions: Attribution[];
 };
 
 export type City = { name: string; region?: string; country_code: string };
@@ -66,6 +67,7 @@ type StarterStep = {
   search_url: string;
   why_it_fits: string;
   checks: string[];
+  suggested_place?: { name: string; maps_url: string; attributions: Attribution[] };
 };
 
 export type StarterOutline = { location: string; currency: string; steps: StarterStep[] };
