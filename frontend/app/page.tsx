@@ -3,7 +3,7 @@
 import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import PlanResult from "./plan-result";
-import { bangaloreExample, createPlan, emptyForm, revisePlan, revisionEdits, toRequest } from "./plan-api";
+import { createPlan, emptyForm, revisePlan, revisionEdits, toRequest } from "./plan-api";
 import type { CityChoice, PlannerForm, PlanRequest, PlanResponse } from "./plan-api";
 
 export default function Page() {
@@ -23,10 +23,10 @@ export default function Page() {
     setForm((previous) => ({ ...previous, [key]: value }));
   }
 
-  async function generate(fields: PlannerForm, fresh = false) {
+  async function generate(fields: PlannerForm) {
     if (busy) return;
     const payload = toRequest(fields);
-    const changes = accepted && !fresh ? revisionEdits(accepted.request, payload) : null;
+    const changes = accepted ? revisionEdits(accepted.request, payload) : null;
     setBusy(true);
     setRevising(Boolean(changes));
     setRevisionFeedback(null);
@@ -64,11 +64,6 @@ export default function Page() {
     }
   }
 
-  function tryExample() {
-    setForm(bangaloreExample);
-    void generate(bangaloreExample, true);
-  }
-
   function chooseCity(choice: CityChoice) {
     setForm((previous) => ({
       ...previous,
@@ -99,7 +94,6 @@ export default function Page() {
       <header className="site-header">
         <div className="shell header-inner">
           <a href="/" className="wordmark"><span aria-hidden="true">✦</span> Saturday Planner</a>
-          <button className="button secondary" type="button" onClick={tryExample} disabled={busy}>Try Bangalore example</button>
         </div>
       </header>
       <main className="shell">
@@ -113,13 +107,13 @@ export default function Page() {
             <h2 id="preferences-heading">Your preferences</h2>
             <form onSubmit={submit}>
               <label htmlFor="city">City</label>
-              <input id="city" required placeholder="e.g. Bengaluru" value={form.city} onChange={(event) => setField("city", event.target.value)} {...errorAttributes("city")} />
+              <input id="city" required value={form.city} onChange={(event) => setField("city", event.target.value)} {...errorAttributes("city")} />
               {errorFor("city")}
 
               <details className="location-options" open={Boolean(fieldErrors.region || fieldErrors.country_code || fieldErrors.currency) || undefined}>
                 <summary>State, country and currency</summary>
                 <label htmlFor="region">State or region <span className="optional">optional</span></label>
-                <input id="region" placeholder="e.g. Karnataka" value={form.region} onChange={(event) => setField("region", event.target.value)} {...errorAttributes("region")} />
+                <input id="region" value={form.region} onChange={(event) => setField("region", event.target.value)} {...errorAttributes("region")} />
                 {errorFor("region")}
                 <div className="field-row">
                   <div>

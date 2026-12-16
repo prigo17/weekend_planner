@@ -104,15 +104,6 @@ export const emptyForm: PlannerForm = {
   other_constraints: "",
 };
 
-export const bangaloreExample: PlannerForm = {
-  ...emptyForm,
-  city: "Bangalore",
-  mood: "tired but wants to do something fun",
-  interests: "food, music, walks",
-  vegetarian: true,
-  quiet: true,
-};
-
 function entries(value: string): string[] {
   return value.split(",").map((entry) => entry.trim()).filter(Boolean);
 }

@@ -44,7 +44,7 @@ Set `REVISION_TOKEN_SECRET` to a private value of at least 32 bytes on a hosted 
 
 ## Check the app
 
-- Select **Try Bangalore example**. Check that the result shows named stops, a vegetarian food option, fit explanations and a trace. The itinerary should stay between 10:00 and 14:00 and within the ₹2,000 per-person budget.
+- Enter the assignment's Bangalore request and select **Generate plan**. Check that the result shows named stops, a vegetarian food option, fit explanations and a trace. The itinerary should stay between 10:00 and 14:00 and within the ₹2,000 per-person budget. [Assignment inputs](INSTRUCTIONS.MD#required-input)
 - For a live generation, look for **Draft Itinerary** in the planner trace. A successful GPT call records that GPT proposed an ordered route. A verified GPT itinerary has `mode: "ai"` in the API response. Budget and time revisions usually reuse saved stops and show **Restore Revision Context**.
 - With live providers, try **Udaipur** for four hours and **Jaipur** for six hours from 10:00. Use interests such as food, walks and monuments, select vegetarian, and ask for scenic stops followed by lunch. Check the named visits, confirmed walks, listed prices or spending caps, and flexible time within the window.
 - On each city's result, lower the budget from ₹2,000 to ₹1,500 and select **Revise plan**. Then shorten the window and revise again. Check the spending and time limits, and look for the saved context and refreshed stops in the trace.
@@ -65,7 +65,7 @@ India is the primary market and acceptance target. The app defaults to India and
 
 ## Functional requirements
 
-1. **Collect preferences.** Provide a form for the six assignment inputs, with an editable local Saturday start time that defaults to 10:00. A **Try example** action fills in the assignment's Bangalore request.
+1. **Collect preferences.** Provide a form for the six assignment inputs, with an editable local Saturday start time that defaults to 10:00.
 2. **Resolve the city.** Accept city names and aliases such as Bangalore and Bengaluru. If the location is ambiguous, ask the user to choose a match or add a state or region. Keep their other inputs in the form.
 3. **Create a named itinerary.** GPT proposes an ordered outing of up to five stops in one walkable area, with visit lengths and nearby backups. Show each verified stop's name, address, Maps link, scheduled time, cost information, and reason for the visit.
 4. **Check the schedule and budget.** Each visit must fit the listing's usual Saturday hours, and every walking leg must fit the local window. Aim to use most of the window and show any flexible time. Keep listed upper prices and any spending caps within the per-person budget. Label caps for unlisted entry or meal costs so the user can check them.
@@ -225,7 +225,7 @@ A starter plan gives the user time blocks that fit their Saturday window, search
 
 | Scenario | Expected result |
 | --- | --- |
-| Bangalore assignment example | From the public UI, **Try example** returns a `planned` result with named Bengaluru stops between 10:00 and 14:00 local time and an estimated upper cost of at most ₹2,000. Food stops have vegetarian evidence, crowd levels are marked unverified, and each stop explains its fit. The trace shows at least three executed functions. |
+| Bangalore assignment example | Submitting the assignment inputs through the form returns a `planned` result with named Bengaluru stops between 10:00 and 14:00 local time and an estimated upper cost of at most ₹2,000. Food stops have vegetarian evidence, crowd levels are marked unverified, and each stop explains its fit. The trace shows at least three executed functions. |
 | Jaipur sightseeing and lunch | For six hours from 10:00, look for walkable landmarks before a vegetarian lunch. Show any unlisted entry fees with separate caps. The listed upper spend and fee caps together stay within budget. |
 | Mumbai, Jaipur, and Udupi | Each lookup uses the requested city. Named results use nearby places and show walking time. Sparse data yields a clearly labelled starter plan. |
 | Invalid duration or ambiguous city | An invalid duration produces a field error. An ambiguous city produces one clarification prompt. Both preserve the user's other inputs. |
