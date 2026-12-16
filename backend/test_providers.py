@@ -124,8 +124,12 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([stop["place_id"] for stop in plan["stops"]], ["sample-park", "sample-cafe"])
         self.assertEqual(plan["stops"][1]["walking_minutes_from_previous"], 10)
         self.assertEqual(plan["estimated_cost"]["max"], 280)
+        geocode = next(call for call in self.calls if call.url.host == "geocode.googleapis.com")
+        self.assertEqual(geocode.extensions["timeout"]["connect"], 6.0)
+        self.assertEqual(geocode.extensions["timeout"]["read"], 3.0)
         lookups = [call for call in self.calls if call.url.host == "places.googleapis.com"]
         self.assertEqual(len(lookups), 2)
+        self.assertEqual(lookups[0].extensions["timeout"]["connect"], 3.0)
         self.assertIn("servesVegetarianFood", lookups[1].headers["X-Goog-FieldMask"])
         self.assertIn("locationRestriction", json.loads(lookups[1].content))
         model_call = next(call for call in self.calls if call.url.host == "api.openai.com")
@@ -179,7 +183,8 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(call.url.path.endswith(":searchText") for call in self.calls))
         details = [call.url.path for call in self.calls if call.url.host == "places.googleapis.com"]
         self.assertCountEqual(details, ["/v1/places/sample-park", "/v1/places/sample-cafe"])
-        self.assertTrue(any(call.url.path.endswith("/places/pune-city") for call in self.calls))
+        city = next(call for call in self.calls if call.url.path.endswith("/places/pune-city"))
+        self.assertEqual(city.extensions["timeout"]["connect"], 6.0)
 
     async def test_missing_saved_stops_trigger_at_most_one_replacement_search(self):
         original = await self.plan()

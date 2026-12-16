@@ -26,6 +26,7 @@ PLACE_FIELDS = (
     "attributions",
 )
 GEOCODE_FIELDS = ("placeId", "types", "addressComponents", "viewport")
+GEOCODE_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
 DAY_MINUTES = 24 * 60
 WEEK_MINUTES = 7 * DAY_MINUTES
 SATURDAY = 6 * DAY_MINUTES
@@ -183,13 +184,15 @@ class GoogleMaps:
         self.client = client
         self.api_key = api_key
 
-    async def request(self, method: str, url: str, fields: str, **kwargs) -> dict:
+    async def request(
+        self, method: str, url: str, fields: str, *, timeout: float | httpx.Timeout = 3, **kwargs
+    ) -> dict:
         try:
             response = await self.client.request(
                 method,
                 url,
                 headers={"X-Goog-Api-Key": self.api_key, "X-Goog-FieldMask": fields},
-                timeout=3,
+                timeout=timeout,
                 **kwargs,
             )
             response.raise_for_status()
@@ -207,6 +210,7 @@ class GoogleMaps:
             "GET",
             "https://geocode.googleapis.com/v4/geocode/address/" + quote(address, safe=""),
             ",".join("results." + field for field in GEOCODE_FIELDS),
+            timeout=GEOCODE_TIMEOUT,
             params={"regionCode": request.country_code, "languageCode": "en"},
         )
         cities = {}
@@ -220,6 +224,7 @@ class GoogleMaps:
             "GET",
             "https://geocode.googleapis.com/v4/geocode/places/" + quote(place_id, safe=""),
             ",".join(GEOCODE_FIELDS),
+            timeout=GEOCODE_TIMEOUT,
             params={"languageCode": "en"},
         )
         return parse_city(data, request)
