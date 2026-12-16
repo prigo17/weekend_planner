@@ -40,7 +40,7 @@ env -u OPENAI_API_KEY -u GOOGLE_MAPS_API_KEY uv run --locked --no-env-file uvico
 
 Set the same values as server environment variables on a hosted deployment. Keep real credentials in the ignored environment file or the hosting dashboard.
 
-Set `REVISION_TOKEN_SECRET` to a private value of at least 32 bytes on a hosted deployment so revisions can be verified across instances. Generate one with `openssl rand -hex 32`. Local runs with an empty value use a process-local signing key, and restarting FastAPI creates a new key.
+FastAPI derives a revision signing key from the configured server-side provider credentials. Instances with the same credentials can verify each other's tokens. After changing the credentials, generate a fresh plan. The key-free demo uses a temporary signing key that resets when FastAPI restarts.
 
 ## Check the app
 
@@ -168,7 +168,7 @@ Every response includes `status` and a `trace` array. The trace can be empty whe
 
 ### Revision token
 
-FastAPI signs the context with a server-only key and gives each token a 15-minute lifetime. The page holds the token with the displayed result and sends it in the revision request body. FastAPI checks the signature, schema version, and expiry before contacting providers. A successful revision replaces the displayed result and token together. When a revision produces an error or a prompt, the page keeps the last accepted result and the user's edits. The next revision includes the differences from the last accepted inputs.
+FastAPI signs the context with a server-only key and gives each token a 15-minute lifetime. The page holds the token with the displayed result and sends it in the revision request body. FastAPI checks the signature, schema version, and expiry before contacting providers. A successful revision replaces the displayed result and token together. When a revision produces an error or a prompt, the page keeps the last accepted result and the user's edits. If the token is invalid or expired, the next submission generates a fresh plan from the current inputs.
 
 The token carries the merged inputs, any available preference interpretation, the previous result type, and available Place IDs for the city, ordered stops, and shortlisted alternatives. It also carries the starter reason when the last result was a starter outline. Google permits retaining Place IDs. Fetch names, addresses, hours, prices, dietary evidence, and walking estimates when needed for the new result. [Places caching policy](https://developers.google.com/maps/documentation/places/web-service/policies) · [Place Details API](https://developers.google.com/maps/documentation/places/web-service/place-details) · [Routes caching terms](https://cloud.google.com/maps-platform/terms/maps-service-terms)
 

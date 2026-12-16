@@ -39,7 +39,12 @@ export default function Page() {
         setPreferQuiet(payload.constraints.some((constraint) => quietConstraint.test(constraint)));
       } else if (changes) {
         setRevisionFeedback(response);
-        if (response.status === "revision_expired") setAccepted(null);
+        if (
+          response.status === "revision_expired" ||
+          (response.status === "invalid_input" && response.field_errors.revision_token)
+        ) {
+          setAccepted(null);
+        }
       } else {
         setAccepted(null);
         setResult(response);
@@ -178,11 +183,11 @@ export default function Page() {
           <section ref={resultRef} className="panel result-panel" aria-labelledby="result-heading" aria-busy={busy}>
             {revisionFeedback && (
               <div className="revision-feedback" role="alert">
-                {"question" in revisionFeedback
+                {fieldErrors.revision_token ?? ("question" in revisionFeedback
                   ? revisionFeedback.question
                   : "message" in revisionFeedback
                     ? revisionFeedback.message
-                    : "Check your edits and try again."}
+                    : "Check your edits and try again.")}
                 {revisionFeedback.status === "no_plan" && <p>{revisionFeedback.next_step}</p>}
               </div>
             )}

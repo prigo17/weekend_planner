@@ -62,6 +62,29 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(sum(step["spend_cap"] for step in steps), 160)
         self.assertLessEqual(steps[-1]["end_time"], "10:45")
 
+    async def test_provider_credentials_allow_revisions_across_instances(self):
+        openai = {"OPENAI_API_KEY": "openai-test-key"}
+        maps = {"GOOGLE_MAPS_API_KEY": "maps-test-key"}
+        for credentials in (openai, maps, openai | maps):
+            with self.subTest(configured=tuple(credentials)), patch.dict("os.environ", credentials, clear=True):
+                with patch("revisions._LOCAL_SIGNING_KEY", b"a" * 32):
+                    original = await self.fresh()
+                with patch("revisions._LOCAL_SIGNING_KEY", b"b" * 32):
+                    revised = await self.revise(original["revision_token"], {"budget": 1500, "available_time": 180})
+                self.assertEqual(revised.status_code, 200)
+                self.assertEqual(revised.json()["status"], "planned")
+
+    async def test_rotated_provider_credentials_require_a_fresh_plan(self):
+        with patch.dict("os.environ", {"GOOGLE_MAPS_API_KEY": "previous-maps-key"}, clear=True):
+            original = await self.fresh()
+        with patch.dict("os.environ", {"GOOGLE_MAPS_API_KEY": "current-maps-key"}, clear=True):
+            invalid = await self.revise(original["revision_token"], {"budget": 1500})
+            fresh = await self.fresh()
+            revised = await self.revise(fresh["revision_token"], {"budget": 1500})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("revision_token", invalid.json()["field_errors"])
+        self.assertEqual(revised.status_code, 200)
+
     async def test_modified_signature_returns_a_field_error(self):
         token = (await self.fresh())["revision_token"]
         payload, signature = token.split(".")

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import binascii
 import hmac
+import json
 import os
 import secrets
 from dataclasses import replace
@@ -120,13 +121,11 @@ class ExpiredRevision(Exception):
 
 
 def signing_key() -> bytes:
-    configured = os.environ.get("REVISION_TOKEN_SECRET")
-    if configured:
-        key = configured.encode()
-        if len(key) < 32:
-            raise RuntimeError("The configured revision signing key is too short")
-        return key
-    return _LOCAL_SIGNING_KEY
+    credentials = (os.environ.get("OPENAI_API_KEY", ""), os.environ.get("GOOGLE_MAPS_API_KEY", ""))
+    if not any(credentials):
+        return _LOCAL_SIGNING_KEY
+    # Derive a key dedicated to revision signing across instances with the same configuration.
+    return hmac.digest(json.dumps(credentials).encode(), b"weekend-planner/revision-signing/v1", "sha256")
 
 
 def base64url(value: bytes) -> bytes:
