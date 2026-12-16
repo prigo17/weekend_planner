@@ -34,6 +34,8 @@ function SourceCredits({ providers }: { providers: Attribution[] }) {
 }
 
 function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: boolean }) {
+  const entryBudget = plan.stops.reduce((total, stop) => total + (stop.entry_fee_cap ?? 0), 0);
+  const hasListedCosts = plan.stops.some((stop) => stop.estimated_cost !== undefined);
   return (
     <>
       <div className="result-top">
@@ -44,7 +46,10 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
         <span className="source-tag">{plan.source === "demo" ? "Bengaluru demo data" : "Google Maps"}</span>
       </div>
       <dl className="summary-grid">
-        <div><dt>Estimated spend</dt><dd>{costRange(plan.estimated_cost, plan.currency)}</dd></div>
+        <div>
+          <dt>{entryBudget ? "Listed costs" : "Estimated spend"}</dt>
+          <dd>{hasListedCosts ? costRange(plan.estimated_cost, plan.currency) : "Pending"}</dd>
+        </div>
         <div><dt>Outing length</dt><dd>{durationLabel(plan.duration_minutes)}</dd></div>
         <div><dt>Stops</dt><dd>{plan.stops.length}</dd></div>
       </dl>
@@ -57,11 +62,13 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
             )}
             <div className="stop-meta">
               <span>{stop.start_time}–{stop.end_time}</span>
-              <span>{costRange(stop.estimated_cost, plan.currency)}</span>
+              {stop.estimated_cost && <span>{costRange(stop.estimated_cost, plan.currency)}</span>}
+              {stop.entry_fee_cap !== undefined && <span>{money(stop.entry_fee_cap, plan.currency)} entry cap</span>}
             </div>
             <h3>{stop.name}</h3>
             <p className="address">{stop.address}</p>
             <p>{stop.why_it_fits}</p>
+            {stop.entry_fee_cap !== undefined && <p className="result-note">Confirm the entry fee before visiting.</p>}
             <div className="stop-links">
               <a href={stop.maps_url} target="_blank" rel="noreferrer">Open in Maps ↗</a>
               {stop.source_url && <a href={stop.source_url} target="_blank" rel="noreferrer">Place details ↗</a>}
@@ -70,6 +77,9 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
           </li>
         ))}
       </ol>
+      {entryBudget > 0 && (
+        <p className="result-note">This plan sets aside {money(entryBudget, plan.currency)} of your budget for entry fees to check.</p>
+      )}
       {plan.trade_off && <p className="result-note">{plan.trade_off}</p>}
       {preferQuiet && <p className="result-note">Crowd levels are unverified. The planner favours quieter types of activities where possible.</p>}
       <p className="result-note">Times are local. Costs and walking times are estimates. Check opening hours before you go.</p>

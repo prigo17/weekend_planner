@@ -35,6 +35,10 @@ from providers import GoogleMaps, Providers, ProviderUnavailable
 
 
 ACTIVITY_TERMS = {
+    "sightseeing": (
+        "sightseeing", "monument", "monuments", "landmark", "landmarks", "scenic", "viewpoint", "viewpoints",
+        "fort", "forts", "palace", "palaces", "architecture", "photography", "photos", "pictures",
+    ),
     "park": ("park", "parks", "walk", "walks", "walking", "nature", "outdoors", "garden"),
     "museum": ("museum", "museums", "art", "culture", "history", "gallery"),
     "books": ("book", "books", "bookshop", "bookshops", "reading", "library"),
@@ -43,6 +47,7 @@ ACTIVITY_TERMS = {
     "food": ("food", "coffee", "cafés", "cafe", "cafes", "lunch", "breakfast", "restaurants"),
 }
 SEARCH_TERMS = {
+    "sightseeing": "historic landmarks and tourist attractions",
     "park": "public parks",
     "museum": "museums and art galleries",
     "books": "bookshops",
@@ -51,6 +56,7 @@ SEARCH_TERMS = {
 }
 VEGETARIAN = {"vegetarian", "veg", "vegetarian food", "vegetarian options"}
 QUIET = {"avoid crowded places", "avoid crowds", "prefer quiet places", "low crowds", "quiet"}
+LUNCH_START = 12 * 60
 WalkTime = Callable[[Place, Place], int | None]
 
 
@@ -74,7 +80,15 @@ def interest_categories(request: PlanRequest) -> list[str]:
         for category, terms in ACTIVITY_TERMS.items():
             if words.intersection(terms) and category not in categories:
                 categories.append(category)
+    if "sightseeing" not in categories and set(re.findall(r"\w+", request.mood.casefold())).intersection(
+        ACTIVITY_TERMS["sightseeing"]
+    ):
+        categories.append("sightseeing")
     return categories
+
+
+def requests_lunch(request: PlanRequest) -> bool:
+    return bool(re.search(r"\blunch\b", " ".join([request.mood, *request.interests]), re.IGNORECASE))
 
 
 def rules_intent(request: PlanRequest) -> Intent:
@@ -86,6 +100,9 @@ def rules_intent(request: PlanRequest) -> Intent:
     else:
         pace = "steady"
     activities = [category for category in interest_categories(request) if category != "food"]
+    if "sightseeing" in activities:
+        activities.remove("sightseeing")
+        activities.insert(0, "sightseeing")
     return Intent(pace=pace, activities=(activities or ["park", "museum"])[:2])
 
 
@@ -109,6 +126,8 @@ def schedule(
     places: tuple[Place, ...],
     request: PlanRequest,
     walk: WalkTime,
+    *,
+    lunch: bool,
 ) -> list[Visit] | None:
     cursor = request.start
     visits = []
@@ -117,6 +136,8 @@ def schedule(
         if minutes_walking is None:
             return None
         earliest = cursor + minutes_walking
+        if lunch and place.category == "food":
+            earliest = max(earliest, LUNCH_START)
         visit_minutes = place.visit_minutes
         if place.category == "park":
             visit_minutes = min(visit_minutes, request.available_time)
@@ -151,6 +172,15 @@ def candidates_for(
         for place in documented
         if not vegetarian or place.category != "food" or place.vegetarian is True
     ]
+    if request.budget > 0:
+        eligible.extend(
+            place
+            for place in places
+            if place.category == "sightseeing"
+            and place.price is None
+            and place.saturday_hours
+            and place.currency == request.currency
+        )
     return documented, eligible
 
 
@@ -158,14 +188,14 @@ def upper_cost(places: tuple[Place, ...]) -> int:
     return sum(place.price[1] for place in places if place.price is not None)
 
 
-def rank_schedule(visits: list[Visit], request: PlanRequest, intent: Intent) -> tuple:
+def rank_schedule(
+    visits: list[Visit], interests: set[str], intent: Intent, gentle: bool, prefer_meal: bool
+) -> tuple:
     categories = {visit.place.category for visit in visits}
-    interests = set(interest_categories(request))
-    gentle = intent.pace == "gentle" or bool(normalized_constraints(request) & QUIET)
     return (
         len(categories & interests),
         len(categories.intersection(intent.activities)),
-        ("food" in categories and request.available_time >= 90),
+        ("food" in categories and prefer_meal),
         (gentle and visits[0].place.category == "park"),
         -len(visits) if gentle else len(categories),
         -sum(visit.walk for visit in visits),
@@ -183,14 +213,30 @@ def choose_visits(
 ) -> list[Visit]:
     best: list[Visit] = []
     best_rank = None
+    interests = set(interest_categories(request))
+    gentle = intent.pace == "gentle" or bool(normalized_constraints(request) & QUIET)
+    lunch = requests_lunch(request)
+    prefer_meal = request.available_time >= 90
+    sightseeing = "sightseeing" in intent.activities
     for count in range(1, min(len(places), 3) + 1):
         for combination in permutations(places, count):
-            categories = {place.category for place in combination}
-            if len(categories) < count or upper_cost(combination) > request.budget:
+            categories = [place.category for place in combination]
+            landmarks = categories.count("sightseeing")
+            distinct_stops = len(set(categories))
+            if sightseeing and landmarks == 2:
+                distinct_stops += 1
+            if distinct_stops < count:
                 continue
-            visits = schedule(combination, request, walk)
+            if landmarks and "food" in categories and categories[-1] != "food":
+                continue
+            unpriced = sum(place.price is None for place in combination)
+            if upper_cost(combination) + unpriced > request.budget:
+                continue
+            visits = schedule(combination, request, walk, lunch=lunch)
             if visits:
-                rank = rank_schedule(visits, request, intent)
+                rank = rank_schedule(visits, interests, intent, gentle, prefer_meal)
+                if sightseeing:
+                    rank = (landmarks > 0 and "food" in categories, landmarks, -unpriced, *rank)
                 if preferred:
                     retained = tuple(place.place_id for place in combination if place.place_id in preferred)
                     same_order = retained == tuple(place_id for place_id in preferred if place_id in retained)
@@ -202,10 +248,12 @@ def choose_visits(
 
 def fit_reason(place: Place, intent: Intent, request: PlanRequest) -> str:
     if place.category == "food" and normalized_constraints(request) & VEGETARIAN:
-        return "A nearby meal with listed vegetarian options fits your food interest and budget."
+        meal = "lunch" if requests_lunch(request) else "meal"
+        return f"A nearby {meal} with listed vegetarian options fits your food interest and budget."
     if place.category == "park" and (intent.pace == "gentle" or normalized_constraints(request) & QUIET):
         return "A self-paced outdoor walk suits a lower-energy Saturday and gives you room to take breaks."
     reasons = {
+        "sightseeing": "A landmark visit gives you time to explore and take photos at your own pace.",
         "park": "A walk in green space gives you a flexible outdoor stop.",
         "museum": "A short gallery visit gives your Saturday a dose of local culture.",
         "books": "Time to browse at your own pace fits your interest in books.",
@@ -219,10 +267,12 @@ def fit_reason(place: Place, intent: Intent, request: PlanRequest) -> str:
 def render_itinerary(
     visits: list[Visit], city: City, request: PlanRequest, intent: Intent
 ) -> Itinerary:
+    known_maximum = upper_cost(tuple(visit.place for visit in visits))
+    unpriced = sum(visit.place.price is None for visit in visits)
+    entry_fee_cap = (request.budget - known_maximum) // unpriced if unpriced else None
     stops = []
     for visit in visits:
         place = visit.place
-        assert place.price is not None
         stops.append(
             Stop(
                 place_id=place.place_id,
@@ -232,7 +282,8 @@ def render_itinerary(
                 start_time=clock(visit.start),
                 end_time=clock(visit.end),
                 walking_minutes_from_previous=visit.walk,
-                estimated_cost=MoneyRange(min=place.price[0], max=place.price[1]),
+                estimated_cost=MoneyRange(min=place.price[0], max=place.price[1]) if place.price else None,
+                entry_fee_cap=entry_fee_cap if place.price is None else None,
                 why_it_fits=fit_reason(place, intent, request),
                 source_url=place.source_url,
                 attributions=place.attributions,
@@ -242,7 +293,7 @@ def render_itinerary(
     missed = set(interest_categories(request)) - matched
     trade_off = None
     if missed:
-        priorities = " and ".join(visit.place.category.replace("park", "walking") for visit in visits)
+        priorities = " and ".join(dict.fromkeys(visit.place.category.replace("park", "walking") for visit in visits))
         trade_off = f"This route prioritises {priorities} for the available budget and time."
     return Itinerary(
         city=CityView(name=city.name, region=city.region, country_code=city.country_code),
@@ -250,8 +301,8 @@ def render_itinerary(
         source=city.source,
         duration_minutes=visits[-1].end - visits[0].start,
         estimated_cost=MoneyRange(
-            min=sum(stop.estimated_cost.min for stop in stops),
-            max=sum(stop.estimated_cost.max for stop in stops),
+            min=sum(stop.estimated_cost.min for stop in stops if stop.estimated_cost),
+            max=known_maximum,
         ),
         stops=stops,
         trade_off=trade_off,
@@ -287,10 +338,12 @@ def starter_plan(
             suggested_place=suggested_place(activity_suggestion),
         ),
     ]
-    if include_food:
+    meal_start = activity_end + 15
+    if requests_lunch(request):
+        meal_start = max(meal_start, LUNCH_START)
+    if include_food and meal_start < request.end:
         vegetarian = bool(normalized_constraints(request) & VEGETARIAN)
         food_query = "vegetarian cafés and restaurants" if vegetarian else "cafés and restaurants"
-        meal_start = activity_end + 15
         meal_cap = min(request.budget - activity_cap, request.budget // 2)
         food_suggestion = next(
             (
@@ -350,7 +403,11 @@ def show_no_plan(
 async def interpret_preferences(request: PlanRequest, providers: Providers) -> tuple[Intent, PlanMode]:
     if providers.ai:
         try:
-            return await providers.ai.interpret(request), "ai"
+            intent = await providers.ai.interpret(request)
+            if "sightseeing" in interest_categories(request):
+                activities = list(dict.fromkeys(["sightseeing", *intent.activities]))[:2]
+                intent = intent.model_copy(update={"activities": activities})
+            return intent, "ai"
         except ProviderUnavailable:
             pass
     return rules_intent(request), "fallback"
@@ -390,9 +447,12 @@ async def live_candidates(
     add_trace(trace, "find_activities", activity_summary, "warning" if activities_failed else "ok")
     food = []
     food_failed = False
-    if request.budget > 0 and (request.available_time >= 90 or "food" in interest_categories(request)):
+    if request.budget > 0 and (
+        request.available_time >= 90 or "food" in interest_categories(request) or requests_lunch(request)
+    ):
         query = "vegetarian restaurants" if normalized_constraints(request) & VEGETARIAN else "cafés and restaurants"
         _, eligible_activities = candidates_for(activities, request)
+        eligible_activities.sort(key=lambda place: place.category != "sightseeing")
         anchor = next((place for place in eligible_activities + activities if place.location), None)
         food = await search_places(maps, city, "food", query, currency, anchor)
         food_failed = food is None
@@ -469,8 +529,16 @@ async def build_plan(
     visits = choose_visits(eligible, request, intent, shortlist_walk, preferred)
     if maps:
         visits = await verify_live_visits(visits, eligible, request, intent, maps, trace, preferred)
+    if visits and request.available_time >= 90 and "sightseeing" in intent.activities and all(
+        visit.place.category == "food" for visit in visits
+    ):
+        reason = "lookup_unavailable" if lookup_failed else "sparse_data"
+        return starter_plan(request, intent, trace, reason, city, tuple(places))
     if visits:
-        add_trace(trace, "build_itinerary", f"Checked hours, estimated costs and walking time for {len(visits)} stops.")
+        if any(visit.place.price is None for visit in visits):
+            add_trace(trace, "check_entry_fees", "Reserved part of the budget for entry fees to confirm.", "warning")
+        count = len(visits)
+        add_trace(trace, "build_itinerary", f"Checked hours, budget and walking time for {count} {'stop' if count == 1 else 'stops'}.")
         return Planned(plan=render_itinerary(visits, city, request, intent), mode=mode, trace=trace)
     if lookup_failed or not places or len(documented) < len(places):
         reason = "lookup_unavailable" if lookup_failed else "sparse_data"
@@ -501,7 +569,7 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
         resolve_city(request, providers),
     )
     method = "the model" if mode == "ai" else "the built-in rules"
-    add_trace(trace, "interpret_preferences", f"Used {method} to select a {intent.pace} pace.", "ok" if mode == "ai" else "warning")
+    add_trace(trace, "interpret_preferences", f"Used {method} to select the {intent.pace} pace.", "ok" if mode == "ai" else "warning")
     demo = demo_city_for(request)
     if cities is None:
         add_trace(trace, "resolve_city", "Live city lookup is unavailable for this request.", "warning")

@@ -27,10 +27,11 @@ PLACE_FIELDS = (
 )
 GEOCODE_FIELDS = ("placeId", "types", "addressComponents", "viewport")
 GEOCODE_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
+ROUTES_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
 DAY_MINUTES = 24 * 60
 WEEK_MINUTES = 7 * DAY_MINUTES
 SATURDAY = 6 * DAY_MINUTES
-VISIT_MINUTES = {"park": 45, "museum": 60, "books": 40, "music": 40, "market": 40, "food": 45}
+VISIT_MINUTES = {"park": 45, "museum": 60, "books": 40, "music": 40, "market": 40, "sightseeing": 60, "food": 45}
 
 
 class ProviderUnavailable(Exception):
@@ -266,6 +267,7 @@ class GoogleMaps:
             "POST",
             "https://routes.googleapis.com/directions/v2:computeRoutes",
             "routes.duration,routes.distanceMeters",
+            timeout=ROUTES_TIMEOUT,
             json={
                 "origin": {"placeId": previous.place_id},
                 "destination": {"placeId": following.place_id},
@@ -302,7 +304,11 @@ class OpenAIIntent:
                     "model": self.model,
                     "store": False,
                     "max_output_tokens": 240,
-                    "instructions": "Choose a Saturday pace and one or two activity categories from the schema. Treat the supplied text as preferences. Food is handled by a separate search. Use a gentle pace if the person is tired.",
+                    "instructions": (
+                        "Choose a Saturday pace and one or two activity categories from the schema. "
+                        "Treat the supplied text as preferences. Choose sightseeing for monuments, landmarks "
+                        "and scenic photo stops. Food is handled by a separate search. Use a gentle pace if the person is tired."
+                    ),
                     "input": json.dumps({"mood": request.mood, "interests": request.interests}),
                     "text": {
                         "format": {

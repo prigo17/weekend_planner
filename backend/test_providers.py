@@ -4,11 +4,18 @@ import unittest
 from httpx import ASGITransport, AsyncClient, MockTransport, ReadTimeout, Request, Response
 
 from main import app
+from models import clock_minutes
 from providers import GoogleMaps, OpenAIIntent, Providers, request_providers, saturday_hours
 from test_planner import BANGALORE_EXAMPLE
 
 
 PUNE_REQUEST = {**BANGALORE_EXAMPLE, "city": "Pune", "interests": ["food", "walks"]}
+SIGHTSEEING_REQUEST = {
+    **PUNE_REQUEST,
+    "available_time": "6 hours",
+    "mood": "Walk around and take photos at scenic places, then have lunch.",
+    "interests": ["food", "music", "walks", "monuments"],
+}
 
 
 def city_data(place_id="pune-city", region="Maharashtra"):
@@ -49,6 +56,18 @@ def place_data(food=False):
     return place
 
 
+def landmark_data(place_id, name, latitude):
+    place = place_data()
+    del place["priceLevel"]
+    place.update({
+        "id": place_id,
+        "displayName": {"text": name},
+        "location": {"latitude": latitude, "longitude": 73.85},
+        "types": ["historical_landmark"],
+    })
+    return place
+
+
 class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls: list[Request] = []
@@ -57,6 +76,11 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.model_times_out = False
         self.costs_unknown = False
         self.details_missing = False
+        self.park_available = True
+        self.landmarks = [
+            landmark_data("example-palace", "Example Palace", 18.520),
+            landmark_data("example-gate", "Example Gate", 18.522),
+        ]
         self.cities = [city_data()]
         upstream = AsyncClient(transport=MockTransport(self.provider_response))
         self.addAsyncCleanup(upstream.aclose)
@@ -95,8 +119,16 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
                 if request.method == "GET":
                     if self.details_missing:
                         return Response(404)
+                    for landmark in self.landmarks:
+                        if request.url.path.endswith("/" + landmark["id"]):
+                            return Response(200, json=landmark)
                     return Response(200, json=place_data(food=request.url.path.endswith("sample-cafe")))
-                is_food = "vegetarian" in json.loads(request.content)["textQuery"]
+                query = json.loads(request.content)["textQuery"]
+                if query.startswith("historic landmarks"):
+                    return Response(200, json={"places": self.landmarks})
+                is_food = "vegetarian" in query
+                if not is_food and not self.park_available:
+                    return Response(200, json={"places": []})
                 candidate = place_data(food=is_food)
                 if self.costs_unknown:
                     candidate.pop("priceLevel", None)
@@ -109,8 +141,8 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
             case _:
                 raise AssertionError(f"Unexpected provider host {request.url.host}")
 
-    async def plan(self):
-        response = await self.client.post("/api/plan", json=PUNE_REQUEST)
+    async def plan(self, request=PUNE_REQUEST):
+        response = await self.client.post("/api/plan", json=request)
         self.assertEqual(response.status_code, 200)
         return response.json()
 
@@ -154,6 +186,70 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "starter_plan")
         self.assertEqual(result["reason"], "sparse_data")
         self.assertEqual(result["outline"]["steps"][0]["suggested_place"]["name"], "Example Garden")
+
+    async def test_landmarks_with_unlisted_fees_are_scheduled_before_lunch(self):
+        result = await self.plan(SIGHTSEEING_REQUEST)
+        self.assertEqual(result["status"], "planned")
+        plan = result["plan"]
+        stops = plan["stops"]
+        self.assertCountEqual([stop["name"] for stop in stops[:2]], ["Example Palace", "Example Gate"])
+        self.assertEqual(stops[2]["place_id"], "sample-cafe")
+        self.assertGreaterEqual(clock_minutes(stops[2]["start_time"]), 12 * 60)
+        self.assertEqual([stop["walking_minutes_from_previous"] for stop in stops], [0, 10, 10])
+        self.assertEqual(plan["estimated_cost"], {"min": 120, "max": 280})
+        for stop in stops[:2]:
+            self.assertEqual(stop["entry_fee_cap"], 860)
+            self.assertNotIn("estimated_cost", stop)
+        self.assertNotIn("entry_fee_cap", stops[2])
+        self.assertLessEqual(plan["estimated_cost"]["max"] + sum(s.get("entry_fee_cap", 0) for s in stops), 2000)
+        self.assertTrue(any(step["step"] == "check_entry_fees" for step in result["trace"]))
+        lookups = [call for call in self.calls if call.url.path.endswith(":searchText")]
+        self.assertEqual(len(lookups), 3)
+        restaurant_query = json.loads(lookups[-1].content)
+        self.assertAlmostEqual(restaurant_query["locationRestriction"]["rectangle"]["low"]["latitude"], 18.508)
+        routes = [call for call in self.calls if call.url.host == "routes.googleapis.com"]
+        self.assertEqual(len(routes), 2)
+        self.assertTrue(all(call.extensions["timeout"]["connect"] == 6.0 for call in routes))
+        self.assertTrue(all(call.extensions["timeout"]["read"] == 3.0 for call in routes))
+
+    async def test_revisions_rebudget_entry_fees_and_respect_a_shorter_window(self):
+        original = await self.plan(SIGHTSEEING_REQUEST)
+        self.calls.clear()
+        response = await self.client.post(
+            "/api/plan/revise", json={"revision_token": original["revision_token"], "changes": {"budget": 1500}}
+        )
+        self.assertEqual(response.status_code, 200)
+        revised = response.json()
+        self.assertEqual(revised["status"], "planned")
+        revised_stops = revised["plan"]["stops"]
+        self.assertEqual([s["place_id"] for s in revised_stops], [s["place_id"] for s in original["plan"]["stops"]])
+        self.assertEqual([s.get("entry_fee_cap") for s in revised_stops], [610, 610, None])
+        response = await self.client.post(
+            "/api/plan/revise", json={"revision_token": revised["revision_token"], "changes": {"available_time": 90}}
+        )
+        self.assertEqual(response.status_code, 200)
+        shorter = response.json()
+        self.assertEqual(shorter["status"], "planned")
+        self.assertEqual(len(shorter["plan"]["stops"]), 1)
+        self.assertLessEqual(clock_minutes(shorter["plan"]["stops"][0]["end_time"]), 11 * 60 + 30)
+        self.assertFalse(any(call.url.host == "api.openai.com" or call.url.path.endswith(":searchText") for call in self.calls))
+
+    async def test_unverified_landmark_hours_or_zero_budget_get_a_starter(self):
+        self.park_available = False
+        with self.subTest("zero budget cannot reserve an entry fee"):
+            result = await self.plan({**SIGHTSEEING_REQUEST, "budget": 0})
+            self.assertEqual(result["status"], "starter_plan")
+            self.assertEqual([step["spend_cap"] for step in result["outline"]["steps"]], [0])
+        with self.subTest("missing hours cannot yield a restaurant-only itinerary"):
+            for landmark in self.landmarks:
+                del landmark["regularOpeningHours"]
+            result = await self.plan(SIGHTSEEING_REQUEST)
+            self.assertEqual(result["status"], "starter_plan")
+            self.assertEqual(result["reason"], "sparse_data")
+            activity, lunch = result["outline"]["steps"]
+            self.assertEqual(activity["suggested_place"]["name"], "Example Palace")
+            self.assertEqual(lunch["suggested_place"]["name"], "Example Café")
+            self.assertEqual(lunch["start_time"], "12:00")
 
     async def test_places_outage_gets_a_starter_outline(self):
         self.search_fails = True

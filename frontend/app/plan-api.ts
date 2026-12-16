@@ -42,7 +42,8 @@ export type Stop = {
   start_time: string;
   end_time: string;
   walking_minutes_from_previous: number;
-  estimated_cost: Cost;
+  estimated_cost?: Cost;
+  entry_fee_cap?: number;
   why_it_fits: string;
   source_url?: string;
   attributions: Attribution[];

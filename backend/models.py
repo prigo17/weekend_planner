@@ -5,7 +5,8 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 
-Category = Literal["park", "museum", "books", "music", "market", "food"]
+ActivityCategory = Literal["park", "museum", "books", "music", "market", "sightseeing"]
+Category = Literal[ActivityCategory, "food"]
 Source = Literal["demo", "google"]
 PlanMode = Literal["ai", "fallback"]
 StarterReason = Literal["sparse_data", "lookup_unavailable"]
@@ -82,9 +83,7 @@ class Intent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     pace: Literal["gentle", "steady", "active"]
-    activities: list[Literal["park", "museum", "books", "music", "market"]] = Field(
-        min_length=1, max_length=2
-    )
+    activities: list[ActivityCategory] = Field(min_length=1, max_length=2)
 
 
 class Attribution(BaseModel):
@@ -157,7 +156,8 @@ class Stop(BaseModel):
     start_time: str
     end_time: str
     walking_minutes_from_previous: int
-    estimated_cost: MoneyRange
+    estimated_cost: MoneyRange | None = None
+    entry_fee_cap: int | None = Field(default=None, gt=0)
     why_it_fits: str
     source_url: str | None = None
     attributions: tuple[Attribution, ...] = ()
