@@ -1,8 +1,8 @@
 import asyncio
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
-from itertools import permutations
+from dataclasses import dataclass, replace
+from itertools import combinations, permutations
 from math import asin, ceil, cos, radians, sin, sqrt
 
 from catalog import DEMO_PLACES, demo_city_for, demo_walk, maps_search
@@ -11,8 +11,11 @@ from models import (
     City,
     CityChoice,
     CityView,
+    DraftStop,
     Intent,
     Itinerary,
+    ItineraryDraft,
+    MAX_DRAFT_STOPS,
     MoneyRange,
     NeedsInput,
     NoPlan,
@@ -57,6 +60,9 @@ SEARCH_TERMS = {
 VEGETARIAN = {"vegetarian", "veg", "vegetarian food", "vegetarian options"}
 QUIET = {"avoid crowded places", "avoid crowds", "prefer quiet places", "low crowds", "quiet"}
 LUNCH_START = 12 * 60
+MAX_BACKUP_SEARCHES = 3
+MAX_ROUTE_REPAIRS = 2
+MIN_DRAFT_VISIT = {"food": 35, "sightseeing": 35, "museum": 35}
 WalkTime = Callable[[Place, Place], int | None]
 
 
@@ -67,6 +73,7 @@ class PlanningRun:
     mode: PlanMode = "fallback"
     city: City | None = None
     candidates: tuple[Place, ...] = ()
+    drafted: bool = False
 
 
 def add_trace(trace: list[TraceStep], step: str, summary: str, status="ok") -> None:
@@ -128,6 +135,7 @@ def schedule(
     walk: WalkTime,
     *,
     lunch: bool,
+    allow_shorter: bool = False,
 ) -> list[Visit] | None:
     cursor = request.start
     visits = []
@@ -143,8 +151,13 @@ def schedule(
             visit_minutes = min(visit_minutes, request.available_time)
         for opens, closes in place.saturday_hours or ():
             start = max(earliest, opens)
-            end = start + visit_minutes
-            if end <= min(request.end, closes) and (not visits or start - earliest <= 45):
+            latest = min(request.end, closes)
+            planned_minutes = visit_minutes
+            if allow_shorter:
+                planned_minutes = min(visit_minutes, latest - start)
+            minimum = min(visit_minutes, MIN_DRAFT_VISIT.get(place.category, 20))
+            end = start + planned_minutes
+            if planned_minutes >= minimum and end <= latest and (not visits or start - earliest <= 45):
                 visits.append(Visit(place, start, end, minutes_walking))
                 cursor = end
                 break
@@ -176,16 +189,24 @@ def candidates_for(
         eligible.extend(
             place
             for place in places
-            if place.category == "sightseeing"
-            and place.price is None
+            if place.price is None
             and place.saturday_hours
             and place.currency == request.currency
+            and (
+                place.category == "sightseeing"
+                or (place.draft_reason and place.category in {"park", "museum"})
+                or (place.draft_reason and place.category == "food" and (not vegetarian or place.vegetarian is True))
+            )
         )
     return documented, eligible
 
 
 def upper_cost(places: tuple[Place, ...]) -> int:
     return sum(place.price[1] for place in places if place.price is not None)
+
+
+def scheduled_minutes(visits: list[Visit]) -> int:
+    return sum(visit.end - visit.start + visit.walk for visit in visits)
 
 
 def rank_schedule(
@@ -210,6 +231,8 @@ def choose_visits(
     intent: Intent,
     walk: WalkTime,
     preferred: tuple[str, ...] = (),
+    *,
+    drafted: bool = False,
 ) -> list[Visit]:
     best: list[Visit] = []
     best_rank = None
@@ -218,24 +241,48 @@ def choose_visits(
     lunch = requests_lunch(request)
     prefer_meal = request.available_time >= 90
     sightseeing = "sightseeing" in intent.activities
-    for count in range(1, min(len(places), 3) + 1):
-        for combination in permutations(places, count):
+    picks = combinations if drafted else permutations
+    limit = MAX_DRAFT_STOPS if drafted else 3
+    if drafted:
+        places = sorted(places, key=lambda place: place.draft_order if place.draft_order is not None else limit)
+    requested_meal = lunch or "food" in interests
+    target = request.available_time * 0.85
+    for count in range(1, min(len(places), limit) + 1):
+        for combination in picks(places, count):
+            if drafted and len({place.place_id for place in combination}) != count:
+                continue
+            if drafted:
+                positions = [place.draft_order for place in combination if place.draft_order is not None]
+                if len(set(positions)) != len(positions):
+                    continue
             categories = [place.category for place in combination]
             landmarks = categories.count("sightseeing")
             distinct_stops = len(set(categories))
             if sightseeing and landmarks == 2:
                 distinct_stops += 1
-            if distinct_stops < count:
+            if not drafted and distinct_stops < count:
                 continue
-            if landmarks and "food" in categories and categories[-1] != "food":
+            if not drafted and landmarks and "food" in categories and categories[-1] != "food":
                 continue
             unpriced = sum(place.price is None for place in combination)
             if upper_cost(combination) + unpriced > request.budget:
                 continue
-            visits = schedule(combination, request, walk, lunch=lunch)
+            visits = schedule(combination, request, walk, lunch=lunch, allow_shorter=drafted)
             if visits:
                 rank = rank_schedule(visits, interests, intent, gentle, prefer_meal)
-                if sightseeing:
+                if drafted:
+                    activity = any(category != "food" for category in categories)
+                    planned = scheduled_minutes(visits)
+                    draft_names = sum(place.named_in_draft for place in combination)
+                    rank = (
+                        activity and requested_meal and "food" in categories,
+                        activity,
+                        planned >= target,
+                        draft_names if planned >= target else 0,
+                        planned - sum(visit.walk for visit in visits),
+                        *rank,
+                    )
+                elif sightseeing:
                     rank = (landmarks > 0 and "food" in categories, landmarks, -unpriced, *rank)
                 if preferred:
                     retained = tuple(place.place_id for place in combination if place.place_id in preferred)
@@ -247,6 +294,8 @@ def choose_visits(
 
 
 def fit_reason(place: Place, intent: Intent, request: PlanRequest) -> str:
+    if place.draft_reason:
+        return place.draft_reason
     if place.category == "food" and normalized_constraints(request) & VEGETARIAN:
         meal = "lunch" if requests_lunch(request) else "meal"
         return f"A nearby {meal} with listed vegetarian options fits your food interest and budget."
@@ -268,17 +317,27 @@ def render_itinerary(
     visits: list[Visit], city: City, request: PlanRequest, intent: Intent
 ) -> Itinerary:
     known_maximum = upper_cost(tuple(visit.place for visit in visits))
-    unpriced = sum(visit.place.price is None for visit in visits)
-    entry_fee_cap = (request.budget - known_maximum) // unpriced if unpriced else None
+    unpriced_meals = sum(visit.place.price is None and visit.place.category == "food" for visit in visits)
+    unpriced_entries = sum(visit.place.price is None and visit.place.category != "food" for visit in visits)
+    remaining = request.budget - known_maximum
+    meal_cap = min(max(1, request.budget // 2), remaining // (unpriced_meals + unpriced_entries)) if unpriced_meals else 0
+    entry_cap = (remaining - meal_cap * unpriced_meals) // unpriced_entries if unpriced_entries else 0
     stops = []
     for visit in visits:
         place = visit.place
         price = place.price
         reason = fit_reason(place, intent, request)
+        entry_fee_cap = None
+        meal_budget_cap = None
         if price is None:
-            assert entry_fee_cap is not None
-            price = (0, entry_fee_cap)
-            reason += " Confirm that admission fits the displayed spending cap."
+            if place.category == "food":
+                meal_budget_cap = meal_cap
+                price = (0, meal_cap)
+                reason += " Check menu prices against the displayed meal cap."
+            else:
+                entry_fee_cap = entry_cap
+                price = (0, entry_cap)
+                reason += " Confirm that admission fits the displayed spending cap."
         stops.append(
             Stop(
                 place_id=place.place_id,
@@ -289,10 +348,12 @@ def render_itinerary(
                 end_time=clock(visit.end),
                 walking_minutes_from_previous=visit.walk,
                 estimated_cost=MoneyRange(min=price[0], max=price[1]),
-                entry_fee_cap=entry_fee_cap if place.price is None else None,
+                entry_fee_cap=entry_fee_cap,
+                meal_budget_cap=meal_budget_cap,
                 why_it_fits=reason,
                 source_url=place.source_url,
                 attributions=place.attributions,
+                draft_order=place.draft_order,
             )
         )
     matched = {visit.place.category for visit in visits}
@@ -306,6 +367,9 @@ def render_itinerary(
         currency=request.currency or "INR",
         source=city.source,
         duration_minutes=visits[-1].end - visits[0].start,
+        window_start=clock(request.start),
+        window_end=clock(request.end),
+        scheduled_minutes=scheduled_minutes(visits),
         estimated_cost=MoneyRange(
             min=sum(stop.estimated_cost.min for stop in stops),
             max=sum(stop.estimated_cost.max for stop in stops),
@@ -406,17 +470,21 @@ def show_no_plan(
     return NoPlan(field=field, message=message, next_step=next_step, trace=trace)
 
 
-async def interpret_preferences(request: PlanRequest, providers: Providers) -> tuple[Intent, PlanMode]:
-    if providers.ai:
+async def draft_itinerary(request: PlanRequest, providers: Providers) -> ItineraryDraft | None:
+    if providers.ai and providers.maps:
         try:
-            intent = await providers.ai.interpret(request)
-            if "sightseeing" in interest_categories(request):
-                activities = list(dict.fromkeys(["sightseeing", *intent.activities]))[:2]
-                intent = intent.model_copy(update={"activities": activities})
-            return intent, "ai"
+            return await providers.ai.draft(request)
         except ProviderUnavailable:
             pass
-    return rules_intent(request), "fallback"
+    return None
+
+
+def draft_intent(draft: ItineraryDraft, request: PlanRequest) -> Intent:
+    categories = [stop.category for stop in draft.stops if stop.category != "food"]
+    if "sightseeing" in interest_categories(request):
+        categories.insert(0, "sightseeing")
+    activities = list(dict.fromkeys(categories))[:2]
+    return Intent(pace=draft.pace, activities=activities or rules_intent(request).activities)
 
 
 async def resolve_city(request: PlanRequest, providers: Providers) -> list[City] | None:
@@ -429,10 +497,10 @@ async def resolve_city(request: PlanRequest, providers: Providers) -> list[City]
 
 
 async def search_places(
-    maps: GoogleMaps, city: City, category: Category, query: str, currency: str, anchor: Place | None = None
+    maps: GoogleMaps, city: City, category: Category, query: str, currency: str, anchor: Place | None = None, *, page_size: int = 6
 ) -> list[Place] | None:
     try:
-        return await maps.search(city, category, query, currency, anchor)
+        return await maps.search(city, category, query, currency, anchor, page_size=page_size)
     except ProviderUnavailable:
         return None
 
@@ -468,6 +536,136 @@ async def live_candidates(
     return list(unique.values()), activities_failed or food_failed
 
 
+def usable_draft_place(place: Place, stop: DraftStop, request: PlanRequest, reason: str) -> Place | None:
+    minutes = stop.visit_minutes
+    if place.category == "sightseeing" and re.search(r"\b(gate|statue|clock tower|viewpoint|ghat)\b", place.name, re.IGNORECASE):
+        minutes = min(minutes, 30)
+    candidate = replace(place, visit_minutes=minutes, draft_reason=reason)
+    _, eligible = candidates_for([candidate], request)
+    if not eligible or upper_cost((candidate,)) + (candidate.price is None) > request.budget:
+        return None
+    if schedule((candidate,), request, shortlist_walk, lunch=requests_lunch(request), allow_shorter=True):
+        return candidate
+    return None
+
+
+async def verify_draft_places(
+    maps: GoogleMaps, city: City, request: PlanRequest, draft: ItineraryDraft, intent: Intent, trace: list[TraceStep]
+) -> tuple[list[Place], bool]:
+    currency = request.currency or "INR"
+    alternative_reason = "This nearby alternative fits the activity and keeps the outing in the same area."
+
+    async def match(stop: DraftStop, name: str, reason: str) -> tuple[Place | None, bool]:
+        try:
+            matches = await maps.named_places(city, stop.category, name, currency)
+        except ProviderUnavailable:
+            return None, True
+        for place in matches:
+            if candidate := usable_draft_place(place, stop, request, reason):
+                return replace(candidate, named_in_draft=True), False
+        return None, False
+
+    primary = await asyncio.gather(*(match(stop, stop.name, stop.reason) for stop in draft.stops))
+    places = [place for place, _ in primary]
+    lookup_failed = any(failed for _, failed in primary)
+    missing = [index for index, place in enumerate(places) if place is None]
+    missing.sort(key=lambda index: draft.stops[index].category != "food")
+    backups = [index for index in missing if draft.stops[index].backup and draft.stops[index].backup != draft.stops[index].name]
+    attempted = backups[:MAX_BACKUP_SEARCHES]
+    replacements = await asyncio.gather(*(
+        match(draft.stops[index], draft.stops[index].backup, alternative_reason) for index in attempted
+    ))
+    for index, (place, failed) in zip(attempted, replacements):
+        places[index] = place
+        lookup_failed = lookup_failed or failed
+
+    verified = ordered_draft_places(places)
+    estimate = choose_visits(verified, request, intent, shortlist_walk, drafted=True)
+    if verified and scheduled_minutes(estimate) < request.available_time * 0.85 and (
+        len(estimate) < len(draft.stops) or len(draft.stops) >= 3
+    ):
+        repaired, repair_failed = await repair_draft_area(maps, city, request, draft, places)
+        lookup_failed = lookup_failed or repair_failed
+        alternative = choose_visits(repaired, request, intent, shortlist_walk, drafted=True)
+        if draft_coverage(alternative, request) > draft_coverage(estimate, request):
+            verified = repaired
+            add_trace(trace, "repair_draft_area", "Replaced disconnected stops with verified places in the same walkable area.")
+    verified_slots = len({place.draft_order for place in verified})
+    add_trace(
+        trace, "verify_drafted_places", f"Found verified listings for {verified_slots} of {len(draft.stops)} itinerary stops.",
+        "ok" if verified_slots == len(draft.stops) else "warning",
+    )
+    return verified, lookup_failed
+
+
+def ordered_draft_places(places: list[Place | None]) -> list[Place]:
+    unique = {}
+    for index, place in enumerate(places):
+        if place:
+            unique.setdefault(place.place_id, replace(place, draft_order=index))
+    return list(unique.values())
+
+
+def draft_coverage(visits: list[Visit], request: PlanRequest) -> tuple:
+    categories = {visit.place.category for visit in visits}
+    requested_meal = requests_lunch(request) or "food" in interest_categories(request)
+    return requested_meal and "food" in categories and len(categories) > 1, scheduled_minutes(visits)
+
+
+async def repair_draft_area(
+    maps: GoogleMaps, city: City, request: PlanRequest, draft: ItineraryDraft, places: list[Place | None]
+) -> tuple[list[Place], bool]:
+    verified = [place for place in places if place and place.location]
+    if not verified:
+        return [], False
+
+    def area_rank(place: Place) -> tuple:
+        neighbours = [other for other in verified if shortlist_walk(place, other) is not None]
+        activity_count = sum(other.category != "food" for other in neighbours)
+        return len(neighbours), activity_count, place.category != "food", place.review_count
+
+    anchor = max(verified, key=area_rank)
+    currency = request.currency or "INR"
+    restaurant_query = "local vegetarian restaurants" if normalized_constraints(request) & VEGETARIAN else "local restaurants"
+    activities, restaurants = await asyncio.gather(
+        search_places(maps, city, "sightseeing", SEARCH_TERMS["sightseeing"], currency, anchor, page_size=12),
+        search_places(maps, city, "food", restaurant_query, currency, anchor, page_size=10),
+    )
+    repaired = []
+    reserved = {place.place_id for place in places if place and shortlist_walk(anchor, place) is not None}
+    for index, stop in enumerate(draft.stops):
+        current = places[index]
+        if current and shortlist_walk(anchor, current) is not None:
+            repaired.append(replace(current, draft_order=index))
+        pool = restaurants if stop.category == "food" else activities
+        choices = [
+            place for place in pool or []
+            if place.place_id not in reserved and shortlist_walk(anchor, place) is not None
+        ]
+        choices.sort(key=lambda place: (
+            place.price is not None if stop.category == "food" else "museum" in place.types,
+            place.review_count >= 100,
+            place.rating or 0,
+            place.review_count,
+        ), reverse=True)
+        added = 0
+        for place in choices:
+            reason = "A nearby alternative keeps this part of the outing in the same area."
+            if place.category == "food" and place.vegetarian is True:
+                reason = "A nearby restaurant with listed vegetarian options fits the meal stop."
+            if place.category != "food":
+                if "museum" in place.types:
+                    place = replace(place, category="museum")
+                elif set(place.types) & {"park", "garden", "botanical_garden"}:
+                    place = replace(place, category="park")
+            if candidate := usable_draft_place(place, stop, request, reason):
+                repaired.append(replace(candidate, draft_order=index))
+                added += 1
+                if added == 2:
+                    break
+    return repaired, activities is None or restaurants is None
+
+
 def shortlist_walk(previous: Place, following: Place) -> int | None:
     if previous.source == following.source == "demo":
         return demo_walk(previous, following)
@@ -477,7 +675,7 @@ def shortlist_walk(previous: Place, following: Place) -> int | None:
     lat2, lon2 = map(radians, following.location)
     haversine = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2
     metres = 12_742_000 * asin(sqrt(min(1, haversine)))
-    if metres <= 1000:
+    if metres <= 1250:
         return ceil(metres / 60) + 5
     return None
 
@@ -489,6 +687,10 @@ async def check_walk(maps: GoogleMaps, previous: Place, following: Place) -> int
         return None
 
 
+def walking_pairs(visits: list[Visit]) -> list[tuple[Place, Place]]:
+    return [(a.place, b.place) for a, b in zip(visits, visits[1:])]
+
+
 async def verify_live_visits(
     visits: list[Visit],
     eligible: list[Place],
@@ -497,27 +699,40 @@ async def verify_live_visits(
     maps: GoogleMaps,
     trace: list[TraceStep],
     preferred: tuple[str, ...] = (),
+    *,
+    drafted: bool = False,
 ) -> list[Visit]:
     if len(visits) <= 1:
         return visits
-    pairs = [(a.place, b.place) for a, b in zip(visits, visits[1:])]
-    durations = await asyncio.gather(*(check_walk(maps, a, b) for a, b in pairs))
-    confirmed = {
-        (a.place_id, b.place_id): duration
-        for (a, b), duration in zip(pairs, durations)
-        if duration is not None
-    }
+    checked: dict[tuple[str, str], int | None] = {}
+
+    async def verify_pairs(pairs: list[tuple[Place, Place]]) -> None:
+        durations = await asyncio.gather(*(check_walk(maps, a, b) for a, b in pairs))
+        checked.update({(a.place_id, b.place_id): duration for (a, b), duration in zip(pairs, durations)})
+
+    def confirmed_walk(previous: Place, following: Place) -> int | None:
+        return checked.get((previous.place_id, following.place_id))
+
+    def estimate_unchecked_walk(previous: Place, following: Place) -> int | None:
+        leg = (previous.place_id, following.place_id)
+        return checked[leg] if leg in checked else shortlist_walk(previous, following)
+
+    await verify_pairs(walking_pairs(visits))
+    confirmed_visits = choose_visits(eligible, request, intent, confirmed_walk, preferred, drafted=drafted)
+    if drafted and len(confirmed_visits) < len(visits):
+        repaired = choose_visits(eligible, request, intent, estimate_unchecked_walk, preferred, drafted=True)
+        missing = [(a, b) for a, b in walking_pairs(repaired) if (a.place_id, b.place_id) not in checked]
+        if missing:
+            await verify_pairs(missing[:MAX_ROUTE_REPAIRS])
+            confirmed_visits = choose_visits(eligible, request, intent, confirmed_walk, preferred, drafted=True)
+    confirmed = sum(duration is not None for duration in checked.values())
     add_trace(
         trace,
         "check_walking_routes",
-        f"Confirmed {len(confirmed)} of {len(pairs)} walking legs.",
-        "ok" if len(confirmed) == len(pairs) else "warning",
+        f"Confirmed {confirmed} of {len(checked)} walking legs.",
+        "ok" if confirmed == len(checked) else "warning",
     )
-
-    def confirmed_walk(previous: Place, following: Place) -> int | None:
-        return confirmed.get((previous.place_id, following.place_id))
-
-    return choose_visits(eligible, request, intent, confirmed_walk, preferred)
+    return confirmed_visits
 
 
 async def build_plan(
@@ -530,19 +745,23 @@ async def build_plan(
     maps: GoogleMaps | None = None,
     lookup_failed: bool = False,
     preferred: tuple[str, ...] = (),
+    *,
+    drafted: bool = False,
 ) -> PlanResult:
     documented, eligible = candidates_for(places, request)
-    visits = choose_visits(eligible, request, intent, shortlist_walk, preferred)
+    visits = choose_visits(eligible, request, intent, shortlist_walk, preferred, drafted=drafted)
     if maps:
-        visits = await verify_live_visits(visits, eligible, request, intent, maps, trace, preferred)
+        visits = await verify_live_visits(visits, eligible, request, intent, maps, trace, preferred, drafted=drafted)
     if visits and request.available_time >= 90 and "sightseeing" in intent.activities and all(
         visit.place.category == "food" for visit in visits
     ):
         reason = "lookup_unavailable" if lookup_failed else "sparse_data"
         return starter_plan(request, intent, trace, reason, city, tuple(places))
     if visits:
-        if any(visit.place.price is None for visit in visits):
+        if any(visit.place.price is None and visit.place.category != "food" for visit in visits):
             add_trace(trace, "check_entry_fees", "Reserved part of the budget for entry fees to confirm.", "warning")
+        if any(visit.place.price is None and visit.place.category == "food" for visit in visits):
+            add_trace(trace, "check_meal_budget", "Set a spending cap for a meal with unlisted prices.", "warning")
         count = len(visits)
         add_trace(trace, "build_itinerary", f"Checked hours, budget and walking time for {count} {'stop' if count == 1 else 'stops'}.")
         return Planned(plan=render_itinerary(visits, city, request, intent), mode=mode, trace=trace)
@@ -570,23 +789,26 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
     if clarification := validate_constraints(request, trace):
         return PlanningRun(clarification)
 
-    (intent, mode), cities = await asyncio.gather(
-        interpret_preferences(request, providers),
+    draft, cities = await asyncio.gather(
+        draft_itinerary(request, providers),
         resolve_city(request, providers),
     )
-    method = "the model" if mode == "ai" else "the built-in rules"
-    add_trace(trace, "interpret_preferences", f"Used {method} to select the {intent.pace} pace.", "ok" if mode == "ai" else "warning")
+    intent = rules_intent(request)
+    if draft:
+        add_trace(trace, "draft_itinerary", f"GPT proposed an ordered route with {len(draft.stops)} stops and visit lengths.")
+    else:
+        add_trace(trace, "draft_itinerary", "The AI draft was unavailable. Used the built-in planning rules.", "warning")
     demo = demo_city_for(request)
     if cities is None:
         add_trace(trace, "resolve_city", "Live city lookup is unavailable for this request.", "warning")
         if demo:
-            return await demo_plan(request, intent, mode, demo, trace)
-        return PlanningRun(starter_plan(request, intent, trace), intent, mode)
+            return await demo_plan(request, intent, "fallback", demo, trace)
+        return PlanningRun(starter_plan(request, intent, trace), intent)
 
     if len(cities) != 1:
         add_trace(trace, "resolve_city", "City lookup needs a more specific location.", "warning")
         if not cities and demo:
-            return await demo_plan(request, intent, mode, demo, trace)
+            return await demo_plan(request, intent, "fallback", demo, trace)
         clarification = NeedsInput(
             field="city",
             question="Which city did you mean? Choose a match or add a state or region.",
@@ -601,8 +823,15 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
     city = cities[0]
     assert providers.maps is not None
     add_trace(trace, "resolve_city", f"Resolved {city.label} with live city lookup.")
+    if draft:
+        drafted_intent = draft_intent(draft, request)
+        places, lookup_failed = await verify_draft_places(providers.maps, city, request, draft, drafted_intent, trace)
+        result = await build_plan(request, drafted_intent, "ai", city, places, trace, providers.maps, lookup_failed, drafted=True)
+        if result.status == "planned":
+            return PlanningRun(result, drafted_intent, "ai", city, tuple(places), drafted=True)
+        add_trace(trace, "use_fallback_planner", "The drafted route could not be verified. Checked other local listings.", "warning")
     places, lookup_failed = await live_candidates(providers.maps, city, request, intent, trace)
-    result = await build_plan(request, intent, mode, city, places, trace, providers.maps, lookup_failed)
+    result = await build_plan(request, intent, "fallback", city, places, trace, providers.maps, lookup_failed)
     if result.status == "starter_plan" and demo:
-        return await demo_plan(request, intent, mode, demo, trace)
-    return PlanningRun(result, intent, mode, city, tuple(places))
+        return await demo_plan(request, intent, "fallback", demo, trace)
+    return PlanningRun(result, intent, city=city, candidates=tuple(places))

@@ -4,6 +4,7 @@ import binascii
 import hmac
 import os
 import secrets
+from dataclasses import replace
 from time import time
 from typing import Annotated, Literal
 
@@ -14,6 +15,7 @@ from models import (
     Budget,
     Category,
     Intent,
+    MAX_DRAFT_STOPS,
     Place,
     Planned,
     PlanMode,
@@ -23,6 +25,7 @@ from models import (
     StarterPlan,
     StarterReason,
     TraceStep,
+    VisitMinutes,
 )
 from planner import (
     SEARCH_TERMS,
@@ -32,6 +35,7 @@ from planner import (
     build_plan,
     candidates_for,
     choose_visits,
+    generate_plan,
     normalized_constraints,
     rules_intent,
     search_places,
@@ -77,6 +81,19 @@ class RevisionRequest(BaseModel):
 class PlaceReference(BaseModel):
     place_id: str
     category: Category
+    visit_minutes: VisitMinutes | None = None
+    draft_reason: str | None = None
+    draft_order: int | None = None
+
+    @classmethod
+    def from_place(cls, place: Place):
+        return cls(
+            place_id=place.place_id,
+            category=place.category,
+            visit_minutes=place.visit_minutes,
+            draft_reason=place.draft_reason,
+            draft_order=place.draft_order,
+        )
 
 
 class RevisionContext(BaseModel):
@@ -89,8 +106,9 @@ class RevisionContext(BaseModel):
     starter_reason: StarterReason | None = None
     city_id: str | None = None
     source: Source | None = None
-    selected: list[PlaceReference] = Field(default_factory=list, max_length=3)
+    selected: list[PlaceReference] = Field(default_factory=list, max_length=MAX_DRAFT_STOPS)
     alternatives: list[PlaceReference] = Field(default_factory=list, max_length=6)
+    drafted: bool = False
 
 
 class InvalidRevision(Exception):
@@ -142,21 +160,29 @@ def merge(context: RevisionContext, changes: PlanChanges) -> PlanRequest:
     return PlanRequest.model_validate(inputs)
 
 
-def add_revision_token(run: PlanningRun, request: PlanRequest) -> PlanResult:
+def add_revision_token(
+    run: PlanningRun, request: PlanRequest, previous: RevisionContext | None = None
+) -> PlanResult:
     result = run.result
     if not isinstance(result, (Planned, StarterPlan)):
         return result
-    candidates = {place.place_id: place for place in run.candidates}
+    candidates = {(place.place_id, place.draft_order): place for place in run.candidates}
     selected = []
     if isinstance(result, Planned):
         for stop in result.plan.stops:
-            if place := candidates.get(stop.place_id):
-                selected.append(PlaceReference(place_id=place.place_id, category=place.category))
-    alternatives = [
-        PlaceReference(place_id=place.place_id, category=place.category)
-        for place in candidates.values()
-        if place.place_id not in {reference.place_id for reference in selected}
-    ][:6]
+            if place := candidates.get((stop.place_id, stop.draft_order)):
+                selected.append(PlaceReference.from_place(place))
+    excluded = {reference.place_id for reference in selected}
+    options = [PlaceReference.from_place(place) for place in candidates.values()]
+    if previous and run.city and previous.city_id == run.city.place_id:
+        options.extend(previous.selected + previous.alternatives)
+    alternatives = []
+    for option in options:
+        if option.place_id not in excluded:
+            alternatives.append(option)
+            excluded.add(option.place_id)
+        if len(alternatives) == 6:
+            break
     context = RevisionContext(
         expires_at=int(time()) + TOKEN_LIFETIME_SECONDS,
         request=request,
@@ -168,6 +194,7 @@ def add_revision_token(run: PlanningRun, request: PlanRequest) -> PlanResult:
         source=run.city.source if run.city else None,
         selected=selected,
         alternatives=alternatives,
+        drafted=run.drafted,
     )
     payload = base64url(context.model_dump_json().encode())
     result.revision_token = (payload + b"." + sign(payload)).decode("ascii")
@@ -175,10 +202,10 @@ def add_revision_token(run: PlanningRun, request: PlanRequest) -> PlanResult:
 
 
 def retains_eligible_stop(
-    places: list[Place], request: PlanRequest, intent: Intent, preferred: tuple[str, ...]
+    places: list[Place], request: PlanRequest, intent: Intent, preferred: tuple[str, ...], *, drafted: bool = False
 ) -> bool:
     _, eligible = candidates_for(places, request)
-    return bool(choose_visits(eligible, request, intent, shortlist_walk, preferred))
+    return bool(choose_visits(eligible, request, intent, shortlist_walk, preferred, drafted=drafted))
 
 
 async def refresh_places(
@@ -186,9 +213,17 @@ async def refresh_places(
 ) -> tuple[list[Place], bool]:
     async def fetch(reference: PlaceReference):
         try:
-            return await maps.details(reference.place_id, reference.category, currency)
+            place = await maps.details(reference.place_id, reference.category, currency)
+            if place:
+                return replace(
+                    place,
+                    visit_minutes=reference.visit_minutes or place.visit_minutes,
+                    draft_reason=reference.draft_reason,
+                    draft_order=reference.draft_order,
+                )
         except ProviderUnavailable:
-            return None
+            pass
+        return None
 
     refreshed = await asyncio.gather(*(fetch(reference) for reference in references))
     return [place for place in refreshed if place is not None], any(place is None for place in refreshed)
@@ -251,8 +286,13 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
         f"Refreshed {len(candidates)} of {len(context.selected)} previous stops by Place ID.",
         "warning" if refresh_failed else "ok",
     )
-    if not retains_eligible_stop(candidates, request, intent, preferred):
-        spare = 3 - len(context.selected)
+    can_reuse = retains_eligible_stop(candidates, request, intent, preferred, drafted=context.drafted)
+    room_to_expand = context.drafted and (
+        request.available_time > context.request.available_time or request.budget > context.request.budget
+    )
+    if not can_reuse or room_to_expand:
+        limit = MAX_DRAFT_STOPS if context.drafted else 3
+        spare = limit - len(context.selected)
         alternatives = context.alternatives[:spare]
         if alternatives:
             refreshed, failed = await refresh_places(maps, alternatives, currency)
@@ -260,7 +300,8 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
             refresh_failed = refresh_failed or failed
             add_trace(trace, "check_saved_alternatives", f"Checked {len(refreshed)} saved alternatives.")
 
-    if not retains_eligible_stop(candidates, request, intent, preferred):
+    replacement_lookup_failed = False
+    if not retains_eligible_stop(candidates, request, intent, preferred, drafted=context.drafted):
         category = context.selected[0].category if context.selected else intent.activities[0]
         if category == "food":
             query = "vegetarian restaurants" if normalized_constraints(request) & VEGETARIAN else "cafés and restaurants"
@@ -268,7 +309,8 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
             query = SEARCH_TERMS[category]
         replacements = await search_places(maps, city, category, query, currency)
         candidates.extend(replacements or [])
-        refresh_failed = refresh_failed or replacements is None
+        replacement_lookup_failed = replacements is None
+        refresh_failed = refresh_failed or replacement_lookup_failed
         add_trace(
             trace,
             "find_replacement",
@@ -279,6 +321,11 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
     unique = list({place.place_id: place for place in candidates}.values())
     result = await build_plan(
         request, intent, context.mode, city, unique, trace,
-        maps=maps, lookup_failed=refresh_failed, preferred=preferred,
+        maps=maps, lookup_failed=refresh_failed, preferred=preferred, drafted=context.drafted,
     )
-    return PlanningRun(result, intent, context.mode, city, tuple(unique))
+    if result.status != "planned" and context.drafted and providers.ai and not replacement_lookup_failed:
+        add_trace(trace, "redraft_after_revision", "The saved stops and targeted replacement could not fit the edit. Requested a new draft.")
+        replanned = await generate_plan(request, providers)
+        replanned.result.trace = trace + replanned.result.trace
+        return replanned
+    return PlanningRun(result, intent, context.mode, city, tuple(unique), drafted=context.drafted)

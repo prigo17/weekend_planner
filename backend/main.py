@@ -95,4 +95,4 @@ async def revise(
         return invalid_input(field_errors(error, prefix="changes."))
     if revised == context.request:
         return invalid_input({"changes": "Change the budget or time before revising the plan."})
-    return add_revision_token(await revise_plan(revised, context, providers), revised)
+    return add_revision_token(await revise_plan(revised, context, providers), revised, previous=context)

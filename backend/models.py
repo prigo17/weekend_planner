@@ -7,11 +7,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 ActivityCategory = Literal["park", "museum", "books", "music", "market", "sightseeing"]
 Category = Literal[ActivityCategory, "food"]
+Pace = Literal["gentle", "steady", "active"]
 Source = Literal["demo", "google"]
 PlanMode = Literal["ai", "fallback"]
 StarterReason = Literal["sparse_data", "lookup_unavailable"]
 ShortText = Annotated[str, Field(min_length=1, max_length=100)]
 Budget = Annotated[int, Field(strict=True, ge=0, le=9_007_199_254_740_991)]
+MAX_DRAFT_STOPS = 5
+VisitMinutes = Annotated[int, Field(strict=True, ge=15, le=150)]
 
 
 def clock(minutes: int) -> str:
@@ -82,8 +85,25 @@ class PlanRequest(BaseModel):
 class Intent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    pace: Literal["gentle", "steady", "active"]
+    pace: Pace
     activities: list[ActivityCategory] = Field(min_length=1, max_length=2)
+
+
+class DraftStop(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: ShortText
+    category: Category
+    visit_minutes: VisitMinutes
+    backup: str = Field(max_length=100)
+    reason: str = Field(min_length=1, max_length=200)
+
+
+class ItineraryDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pace: Pace
+    stops: list[DraftStop] = Field(min_length=1, max_length=MAX_DRAFT_STOPS)
 
 
 class Attribution(BaseModel):
@@ -121,6 +141,12 @@ class Place:
     location: tuple[float, float] | None = None
     source_url: str | None = None
     attributions: tuple[Attribution, ...] = ()
+    types: tuple[str, ...] = ()
+    rating: float | None = None
+    review_count: int = 0
+    draft_reason: str | None = None
+    draft_order: int | None = None
+    named_in_draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,9 +184,11 @@ class Stop(BaseModel):
     walking_minutes_from_previous: int
     estimated_cost: MoneyRange
     entry_fee_cap: int | None = Field(default=None, gt=0)
+    meal_budget_cap: int | None = Field(default=None, gt=0)
     why_it_fits: str
     source_url: str | None = None
     attributions: tuple[Attribution, ...] = ()
+    draft_order: int | None = Field(default=None, exclude=True)
 
 
 class Itinerary(BaseModel):
@@ -168,6 +196,9 @@ class Itinerary(BaseModel):
     currency: str
     source: Source
     duration_minutes: int
+    window_start: str
+    window_end: str
+    scheduled_minutes: int
     estimated_cost: MoneyRange
     stops: list[Stop]
     trade_off: str | None = None

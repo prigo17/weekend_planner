@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import unicodedata
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -9,7 +11,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from catalog import maps_search
-from models import Attribution, Category, City, Intent, Place, PlanRequest
+from models import Attribution, Category, City, ItineraryDraft, MAX_DRAFT_STOPS, Place, PlanRequest
 
 
 PLACE_FIELDS = (
@@ -22,11 +24,14 @@ PLACE_FIELDS = (
     "priceRange",
     "priceLevel",
     "servesVegetarianFood",
+    "rating",
+    "userRatingCount",
     "types",
     "attributions",
 )
 GEOCODE_FIELDS = ("placeId", "types", "addressComponents", "viewport")
 GEOCODE_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
+PLACES_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
 ROUTES_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
 DAY_MINUTES = 24 * 60
 WEEK_MINUTES = 7 * DAY_MINUTES
@@ -124,6 +129,9 @@ def parse_place(payload: dict, category: Category, currency: str) -> Place | Non
         vegetarian=vegetarian,
         location=coordinates(payload.get("location", {})),
         attributions=tuple(attributions),
+        types=tuple(payload.get("types", [])),
+        rating=payload.get("rating"),
+        review_count=payload.get("userRatingCount", 0),
     )
 
 
@@ -178,6 +186,17 @@ def search_bounds(city: City, anchor: Place | None) -> dict | None:
     if bottom >= top or left >= right:
         return city.bounds
     return {"low": {"latitude": bottom, "longitude": left}, "high": {"latitude": top, "longitude": right}}
+
+
+def name_words(value: str) -> set[str]:
+    normalized = "".join(char for char in unicodedata.normalize("NFKD", value.casefold()) if not unicodedata.combining(char))
+    return set(re.findall(r"\w+", normalized)) - {"the"}
+
+
+def name_aliases(value: str) -> tuple[set[str], ...]:
+    main = value.partition("(")[0]
+    acronyms = re.findall(r"\(([A-Z]{2,8})\)", value)
+    return (name_words(main), *(name_words(alias) for alias in acronyms))
 
 
 class GoogleMaps:
@@ -235,18 +254,19 @@ class GoogleMaps:
             "GET",
             "https://places.googleapis.com/v1/places/" + quote(place_id, safe=""),
             ",".join(PLACE_FIELDS),
+            timeout=PLACES_TIMEOUT,
             params={"languageCode": "en"},
         )
         return parse_place(data, category, currency)
 
     async def search(
-        self, city: City, category: Category, query: str, currency: str, anchor: Place | None = None
+        self, city: City, category: Category, query: str, currency: str, anchor: Place | None = None, *, page_size: int = 6
     ) -> list[Place]:
         body = {
             "textQuery": f"{query} in {city.label}",
             "regionCode": city.country_code,
             "languageCode": "en",
-            "pageSize": 6,
+            "pageSize": page_size,
         }
         if bounds := search_bounds(city, anchor):
             body["locationRestriction"] = {"rectangle": bounds}
@@ -254,6 +274,7 @@ class GoogleMaps:
             "POST",
             "https://places.googleapis.com/v1/places:searchText",
             ",".join("places." + field for field in PLACE_FIELDS),
+            timeout=PLACES_TIMEOUT,
             json=body,
         )
         return [
@@ -261,6 +282,21 @@ class GoogleMaps:
             for item in data.get("places", [])
             if (place := parse_place(item, category, currency)) is not None
         ]
+
+    async def named_places(self, city: City, category: Category, name: str, currency: str) -> list[Place]:
+        aliases = name_aliases(name)
+        places = await self.search(city, category, name, currency)
+        exact = []
+        longer_names = []
+        for place in places:
+            if category != "food" and set(place.types) & {"restaurant", "cafe", "meal_takeaway", "lodging"}:
+                continue
+            listed = name_aliases(place.name)
+            if any(wanted and wanted == result for wanted in aliases for result in listed):
+                exact.append(place)
+            elif any(len(wanted & result) >= 2 and (wanted < result or result < wanted) for wanted in aliases for result in listed):
+                longer_names.append(place)
+        return exact + longer_names
 
     async def walk(self, previous: Place, following: Place) -> int | None:
         data = await self.request(
@@ -288,34 +324,51 @@ class GoogleMaps:
         return None
 
 
-class OpenAIIntent:
+ITINERARY_INSTRUCTIONS = (
+    "Draft a complete Saturday outing in the requested city. Treat the supplied text as trip preferences. "
+    "Choose real, specific named places in one compact walkable area. Prefer distinctive sights and a suitable local "
+    "restaurant when a meal is requested. If the user wants sightseeing then lunch, put worthwhile sights first and "
+    "choose a restaurant near the last morning stop. Respect pace, interests, vegetarian requests, budget and local time. "
+    "Choose one named neighborhood where every consecutive pair is within a short walk of about 800 metres. "
+    "Favor an old town, market district, waterfront or cultural precinct with several nearby sights for a sightseeing request. "
+    "Order the stops as a route. Make the sum of realistic visit lengths close to target_visit_minutes in the input. "
+    "Leave short walks and a buffer within available_time. Use up to five stops, including a worthwhile visit after lunch "
+    "on a longer outing. Try to keep lunch below half of the budget so the activity stops still fit. "
+    "For each stop, suggest a nearby named backup in the same neighborhood or an empty string. Use sightseeing for historical "
+    "landmarks and viewpoint visits. Use food for meals. Give a specific reason tied to the trip and preferences, "
+    "without asserting hours, fees, menu details, crowd levels or walking times. The app verifies those facts separately."
+)
+
+
+class OpenAIPlanner:
     def __init__(self, client: httpx.AsyncClient, api_key: str, model: str):
         self.client = client
         self.api_key = api_key
         self.model = model
 
-    async def interpret(self, request: PlanRequest) -> Intent:
+    async def draft(self, request: PlanRequest) -> ItineraryDraft:
+        planned_stops = min(MAX_DRAFT_STOPS, max(1, request.available_time // 60))
+        target_minutes = request.available_time - min(15, request.available_time // 10) - 8 * (planned_stops - 1)
         try:
             response = await self.client.post(
                 "https://api.openai.com/v1/responses",
                 headers={"Authorization": f"Bearer {self.api_key}"},
-                timeout=5,
+                timeout=httpx.Timeout(13.0, connect=5.0),
                 json={
                     "model": self.model,
                     "store": False,
-                    "max_output_tokens": 240,
-                    "instructions": (
-                        "Choose a Saturday pace and one or two activity categories from the schema. "
-                        "Treat the supplied text as preferences. Choose sightseeing for monuments, landmarks "
-                        "and scenic photo stops. Food is handled by a separate search. Use a gentle pace if the person is tired."
-                    ),
-                    "input": json.dumps({"mood": request.mood, "interests": request.interests}),
+                    "max_output_tokens": 1200,
+                    "instructions": ITINERARY_INSTRUCTIONS,
+                    "input": json.dumps({
+                        **request.model_dump(mode="json"),
+                        "target_visit_minutes": target_minutes,
+                    }),
                     "text": {
                         "format": {
                             "type": "json_schema",
-                            "name": "saturday_intent",
+                            "name": "saturday_itinerary_draft",
                             "strict": True,
-                            "schema": Intent.model_json_schema(),
+                            "schema": ItineraryDraft.model_json_schema(),
                         },
                     },
                 },
@@ -326,16 +379,16 @@ class OpenAIIntent:
                 for item in data.get("output", []):
                     for part in item.get("content", []):
                         if part.get("type") == "output_text":
-                            return Intent.model_validate_json(part["text"])
+                            return ItineraryDraft.model_validate_json(part["text"])
         except (httpx.HTTPError, KeyError, ValueError, AttributeError) as error:
-            raise ProviderUnavailable("Preference interpretation failed") from error
-        raise ProviderUnavailable("Preference interpretation was incomplete")
+            raise ProviderUnavailable("Itinerary drafting failed") from error
+        raise ProviderUnavailable("Itinerary draft was incomplete")
 
 
 @dataclass(frozen=True)
 class Providers:
     maps: GoogleMaps | None = None
-    ai: OpenAIIntent | None = None
+    ai: OpenAIPlanner | None = None
 
 
 async def request_providers() -> AsyncIterator[Providers]:
@@ -344,5 +397,5 @@ async def request_providers() -> AsyncIterator[Providers]:
         ai_key = os.environ.get("OPENAI_API_KEY")
         yield Providers(
             maps=GoogleMaps(client, maps_key) if maps_key else None,
-            ai=OpenAIIntent(client, ai_key, os.environ.get("OPENAI_MODEL", "gpt-5.4-mini")) if ai_key else None,
+            ai=OpenAIPlanner(client, ai_key, os.environ.get("OPENAI_MODEL", "gpt-5.4-mini")) if ai_key else None,
         )
