@@ -198,6 +198,8 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         result = await self.plan()
         self.assertEqual(result["status"], "planned")
         self.assertEqual(result["mode"], "fallback")
+        draft = next(step for step in result["trace"] if step["step"] == "draft_itinerary")
+        self.assertIn("The AI draft was unavailable", draft["summary"])
 
     async def test_failed_walking_route_still_produces_a_valid_single_stop(self):
         self.routing_fails = True

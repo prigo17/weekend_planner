@@ -32,6 +32,10 @@ class FullPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         result = response.json()
         self.assertEqual(result["status"], "planned")
+        self.assertEqual(result["mode"], "fallback")
+        draft = next(step for step in result["trace"] if step["step"] == "draft_itinerary")
+        self.assertEqual(draft["status"], "warning")
+        self.assertIn("credentials are missing for OpenAI and Google Maps", draft["summary"])
         plan = result["plan"]
         self.assertEqual(plan["city"]["name"], "Bengaluru")
         self.assertEqual(plan["currency"], "INR")

@@ -797,7 +797,13 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
     if draft:
         add_trace(trace, "draft_itinerary", f"GPT proposed an ordered route with {len(draft.stops)} stops and visit lengths.")
     else:
-        add_trace(trace, "draft_itinerary", "The AI draft was unavailable. Used the built-in planning rules.", "warning")
+        missing = [
+            name for name, provider in (("OpenAI", providers.ai), ("Google Maps", providers.maps)) if provider is None
+        ]
+        cause = "The AI draft was unavailable."
+        if missing:
+            cause = f"Backend credentials are missing for {' and '.join(missing)}."
+        add_trace(trace, "draft_itinerary", f"{cause} Used the built-in planning rules.", "warning")
     demo = demo_city_for(request)
     if cities is None:
         add_trace(trace, "resolve_city", "Live city lookup is unavailable for this request.", "warning")

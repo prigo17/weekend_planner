@@ -6,11 +6,18 @@ Plan a Saturday around your city, budget, available time, mood, interests, and c
 
 Use Python 3.12 or 3.13 with [uv](https://docs.astral.sh/uv/getting-started/installation/) and Node.js 22 or newer with npm. Start the API and frontend in two terminals from the repository root.
 
+### FastAPI with live providers
+
+For a first-time setup, copy `backend/.env.example` to `backend/.env` and set `OPENAI_API_KEY` and `GOOGLE_MAPS_API_KEY`. Google Maps needs Geocoding v4, Places API (New), and Routes API. The default OpenAI model is `gpt-5.4-mini`.
+
 ```sh
 cd backend
-uv sync --locked
-uv run uvicorn main:app --host 127.0.0.1 --port 8000
+uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
 ```
+
+Use `--env-file .env` each time you start the backend to load the credentials from the file. Restart FastAPI after editing it.
+
+### Next.js
 
 ```sh
 cd frontend
@@ -18,16 +25,18 @@ npm ci
 npm run dev -- --hostname 127.0.0.1
 ```
 
-Open [the local planner](http://127.0.0.1:3000). The key-free demo uses a small, labelled Bengaluru catalogue. The Next.js dev server forwards planner API requests to FastAPI on port 8000.
+The Next.js dev server forwards planner API requests to FastAPI on port 8000. [Open the local planner](http://127.0.0.1:3000)
 
-### Enable live providers
+### Key-free demo
 
-Copy `backend/.env.example` to `backend/.env` to configure the optional server-side credentials. A Google Maps key with Geocoding v4, Places API (New) and Routes API enabled verifies the city, venues, Saturday hours and walking legs. An OpenAI key enables full itinerary drafting with `gpt-5.4-mini`. The built-in rules and starter fallback cover provider errors.
+To exercise the demo catalogue and starter fallback, launch FastAPI with the provider keys unset.
 
 ```sh
 cd backend
-uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
+env -u OPENAI_API_KEY -u GOOGLE_MAPS_API_KEY uv run --locked --no-env-file uvicorn main:app --host 127.0.0.1 --port 8000
 ```
+
+### Environment settings
 
 Set the same values as server environment variables on a hosted deployment. Keep real credentials in the ignored environment file or the hosting dashboard.
 
@@ -36,6 +45,7 @@ Set `REVISION_TOKEN_SECRET` to a private value of at least 32 bytes on a hosted 
 ## Check the app
 
 - Select **Try Bangalore example**. Check that the result shows named stops, a vegetarian food option, fit explanations and a trace. The itinerary should stay between 10:00 and 14:00 and within the ₹2,000 per-person budget.
+- For a live generation, look for **Draft Itinerary** in the planner trace. A successful GPT call records that GPT proposed an ordered route. A verified GPT itinerary has `mode: "ai"` in the API response. Budget and time revisions usually reuse saved stops and show **Restore Revision Context**.
 - With live providers, try **Udaipur** for four hours and **Jaipur** for six hours from 10:00. Use interests such as food, walks and monuments, select vegetarian, and ask for scenic stops followed by lunch. Check the named visits, confirmed walks, listed prices or spending caps, and flexible time within the window.
 - On each city's result, lower the budget from ₹2,000 to ₹1,500 and select **Revise plan**. Then shorten the window and revise again. Check the spending and time limits, and look for the saved context and refreshed stops in the trace.
 - Try **Udupi** with the keys unset to exercise the starter time blocks, spending caps, and local search links.
