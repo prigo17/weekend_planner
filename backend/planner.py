@@ -273,6 +273,12 @@ def render_itinerary(
     stops = []
     for visit in visits:
         place = visit.place
+        price = place.price
+        reason = fit_reason(place, intent, request)
+        if price is None:
+            assert entry_fee_cap is not None
+            price = (0, entry_fee_cap)
+            reason += " Confirm that admission fits the displayed spending cap."
         stops.append(
             Stop(
                 place_id=place.place_id,
@@ -282,9 +288,9 @@ def render_itinerary(
                 start_time=clock(visit.start),
                 end_time=clock(visit.end),
                 walking_minutes_from_previous=visit.walk,
-                estimated_cost=MoneyRange(min=place.price[0], max=place.price[1]) if place.price else None,
+                estimated_cost=MoneyRange(min=price[0], max=price[1]),
                 entry_fee_cap=entry_fee_cap if place.price is None else None,
-                why_it_fits=fit_reason(place, intent, request),
+                why_it_fits=reason,
                 source_url=place.source_url,
                 attributions=place.attributions,
             )
@@ -301,8 +307,8 @@ def render_itinerary(
         source=city.source,
         duration_minutes=visits[-1].end - visits[0].start,
         estimated_cost=MoneyRange(
-            min=sum(stop.estimated_cost.min for stop in stops if stop.estimated_cost),
-            max=known_maximum,
+            min=sum(stop.estimated_cost.min for stop in stops),
+            max=sum(stop.estimated_cost.max for stop in stops),
         ),
         stops=stops,
         trade_off=trade_off,

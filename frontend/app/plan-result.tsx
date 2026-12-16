@@ -35,7 +35,8 @@ function SourceCredits({ providers }: { providers: Attribution[] }) {
 
 function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: boolean }) {
   const entryBudget = plan.stops.reduce((total, stop) => total + (stop.entry_fee_cap ?? 0), 0);
-  const hasListedCosts = plan.stops.some((stop) => stop.estimated_cost !== undefined);
+  const hasListedCosts = plan.stops.some((stop) => stop.entry_fee_cap === undefined);
+  const listedCosts = { min: plan.estimated_cost.min, max: plan.estimated_cost.max - entryBudget };
   return (
     <>
       <div className="result-top">
@@ -48,7 +49,7 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
       <dl className="summary-grid">
         <div>
           <dt>{entryBudget ? "Listed costs" : "Estimated spend"}</dt>
-          <dd>{hasListedCosts ? costRange(plan.estimated_cost, plan.currency) : "Pending"}</dd>
+          <dd>{hasListedCosts ? costRange(listedCosts, plan.currency) : "Pending"}</dd>
         </div>
         <div><dt>Outing length</dt><dd>{durationLabel(plan.duration_minutes)}</dd></div>
         <div><dt>Stops</dt><dd>{plan.stops.length}</dd></div>
@@ -62,13 +63,14 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
             )}
             <div className="stop-meta">
               <span>{stop.start_time}–{stop.end_time}</span>
-              {stop.estimated_cost && <span>{costRange(stop.estimated_cost, plan.currency)}</span>}
-              {stop.entry_fee_cap !== undefined && <span>{money(stop.entry_fee_cap, plan.currency)} entry cap</span>}
+              <span>{stop.entry_fee_cap === undefined
+                ? costRange(stop.estimated_cost, plan.currency)
+                : `${money(stop.entry_fee_cap, plan.currency)} entry cap`}
+              </span>
             </div>
             <h3>{stop.name}</h3>
             <p className="address">{stop.address}</p>
             <p>{stop.why_it_fits}</p>
-            {stop.entry_fee_cap !== undefined && <p className="result-note">Confirm the entry fee before visiting.</p>}
             <div className="stop-links">
               <a href={stop.maps_url} target="_blank" rel="noreferrer">Open in Maps ↗</a>
               {stop.source_url && <a href={stop.source_url} target="_blank" rel="noreferrer">Place details ↗</a>}

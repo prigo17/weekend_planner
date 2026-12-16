@@ -156,7 +156,7 @@ class Stop(BaseModel):
     start_time: str
     end_time: str
     walking_minutes_from_previous: int
-    estimated_cost: MoneyRange | None = None
+    estimated_cost: MoneyRange
     entry_fee_cap: int | None = Field(default=None, gt=0)
     why_it_fits: str
     source_url: str | None = None

@@ -196,12 +196,14 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stops[2]["place_id"], "sample-cafe")
         self.assertGreaterEqual(clock_minutes(stops[2]["start_time"]), 12 * 60)
         self.assertEqual([stop["walking_minutes_from_previous"] for stop in stops], [0, 10, 10])
-        self.assertEqual(plan["estimated_cost"], {"min": 120, "max": 280})
+        self.assertEqual(plan["estimated_cost"], {"min": 120, "max": 2000})
         for stop in stops[:2]:
             self.assertEqual(stop["entry_fee_cap"], 860)
-            self.assertNotIn("estimated_cost", stop)
+            self.assertEqual(stop["estimated_cost"], {"min": 0, "max": 860})
+            self.assertIn("Confirm that admission", stop["why_it_fits"])
         self.assertNotIn("entry_fee_cap", stops[2])
-        self.assertLessEqual(plan["estimated_cost"]["max"] + sum(s.get("entry_fee_cap", 0) for s in stops), 2000)
+        self.assertEqual(stops[2]["estimated_cost"], {"min": 120, "max": 280})
+        self.assertEqual(plan["estimated_cost"]["max"], sum(s["estimated_cost"]["max"] for s in stops))
         self.assertTrue(any(step["step"] == "check_entry_fees" for step in result["trace"]))
         lookups = [call for call in self.calls if call.url.path.endswith(":searchText")]
         self.assertEqual(len(lookups), 3)
@@ -223,6 +225,7 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(revised["status"], "planned")
         revised_stops = revised["plan"]["stops"]
         self.assertEqual([s["place_id"] for s in revised_stops], [s["place_id"] for s in original["plan"]["stops"]])
+        self.assertEqual(revised["plan"]["estimated_cost"]["max"], 1500)
         self.assertEqual([s.get("entry_fee_cap") for s in revised_stops], [610, 610, None])
         response = await self.client.post(
             "/api/plan/revise", json={"revision_token": revised["revision_token"], "changes": {"available_time": 90}}
