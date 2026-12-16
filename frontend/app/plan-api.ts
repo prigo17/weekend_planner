@@ -44,6 +44,7 @@ export type Stop = {
   walking_minutes_from_previous: number;
   estimated_cost: Cost;
   entry_fee_cap?: number;
+  meal_budget_cap?: number;
   why_it_fits: string;
   source_url?: string;
   attributions: Attribution[];
@@ -55,6 +56,9 @@ export type Itinerary = {
   currency: string;
   source: "demo" | "google";
   duration_minutes: number;
+  window_start?: string;
+  window_end?: string;
+  scheduled_minutes?: number;
   estimated_cost: Cost;
   stops: Stop[];
   trade_off?: string;

@@ -22,23 +22,23 @@ Open [the local planner](http://127.0.0.1:3000). The key-free demo uses a small,
 
 ### Enable live providers
 
-Copy \`backend/.env.example\` to \`backend/.env\` to configure the optional server-side credentials. A Google Maps key with Geocoding v4, Places API (New) and Routes API enabled supplies live city, place and walking data. An OpenAI key enables model-based preference interpretation. The built-in rules and starter fallback cover provider errors.
+Copy `backend/.env.example` to `backend/.env` to configure the optional server-side credentials. A Google Maps key with Geocoding v4, Places API (New) and Routes API enabled verifies the city, venues, Saturday hours and walking legs. An OpenAI key enables full itinerary drafting with `gpt-5.4-mini`. The built-in rules and starter fallback cover provider errors.
 
-\`\`\`sh
+```sh
 cd backend
-uv run --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
-\`\`\`
+uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
+```
 
 Set the same values as server environment variables on a hosted deployment. Keep real credentials in the ignored environment file or the hosting dashboard.
 
-Set \`REVISION_TOKEN_SECRET\` to a private value of at least 32 bytes on a hosted deployment so revisions can be verified across instances. Generate one with \`openssl rand -hex 32\`. Local runs with an empty value use a process-local signing key, and restarting FastAPI creates a new key.
+Set `REVISION_TOKEN_SECRET` to a private value of at least 32 bytes on a hosted deployment so revisions can be verified across instances. Generate one with `openssl rand -hex 32`. Local runs with an empty value use a process-local signing key, and restarting FastAPI creates a new key.
 
 ## Check the app
 
 - Select **Try Bangalore example**. Check that the result shows named stops, a vegetarian food option, fit explanations and a trace. The itinerary should stay between 10:00 and 14:00 and within the ₹2,000 per-person budget.
-- Change the city to **Udupi** and generate again in key-free mode. Check that the starter plan has time blocks, suggested spending caps, and local search links.
-- Load the Bangalore example again, change the budget to ₹1,500, and select **Revise plan**. Check that the two stops remain and the trace says the planner reused the city context and preferences.
-- Change the available time to **45 minutes** and revise again. Check that the revised itinerary fits the shorter window.
+- With live providers, try **Udaipur** for four hours and **Jaipur** for six hours from 10:00. Use interests such as food, walks and monuments, select vegetarian, and ask for scenic stops followed by lunch. Check the named visits, confirmed walks, listed prices or spending caps, and flexible time within the window.
+- On each city's result, lower the budget from ₹2,000 to ₹1,500 and select **Revise plan**. Then shorten the window and revise again. Check the spending and time limits, and look for the saved context and refreshed stops in the trace.
+- Try **Udupi** with the keys unset to exercise the starter time blocks, spending caps, and local search links.
 - Enter a four-hour duration with a 23:00 start. Check that the form shows a field error and preserves the last accepted itinerary and your edits.
 
 Run the API tests, frontend build and type checks from the repository root.
@@ -57,8 +57,8 @@ India is the primary market and acceptance target. The app defaults to India and
 
 1. **Collect preferences.** Provide a form for the six assignment inputs, with an editable local Saturday start time that defaults to 10:00. A **Try example** action fills in the assignment's Bangalore request.
 2. **Resolve the city.** Accept city names and aliases such as Bangalore and Bengaluru. If the location is ambiguous, ask the user to choose a match or add a state or region. Keep their other inputs in the form.
-3. **Create a named itinerary.** Choose one to three stops in a walkable area. Show each stop's name, address, Maps link, scheduled time, cost information, and one sentence explaining the fit. When the user asks for sightseeing and lunch, look for up to two landmarks and a nearby meal after the visits.
-4. **Check the schedule and budget.** Each visit must fit the listing's usual Saturday hours. Visits, walks, and any gaps must fit within the user's local time window. Keep listed upper cost estimates and any entry fee caps within the per-person budget. For a landmark with listed hours and an unknown admission price, ask the user to confirm the fee fits the cap before visiting.
+3. **Create a named itinerary.** GPT proposes an ordered outing of up to five stops in one walkable area, with visit lengths and nearby backups. Show each verified stop's name, address, Maps link, scheduled time, cost information, and reason for the visit.
+4. **Check the schedule and budget.** Each visit must fit the listing's usual Saturday hours, and every walking leg must fit the local window. Aim to use most of the window and show any flexible time. Keep listed upper prices and any spending caps within the per-person budget. Label caps for unlisted entry or meal costs so the user can check them.
 5. **Apply constraints according to the available evidence.** For `vegetarian`, include food stops with listing evidence of vegetarian options. Treat `avoid crowded places` as a preference for quieter activity types or times and show crowd levels as unverified. Ask a focused question when a mandatory constraint is unclear or falls outside what the planner can evaluate. Use a starter plan if a supported constraint depends on missing listing data and a valid shorter itinerary is unavailable.
 6. **Handle incomplete results.** Return a shorter valid itinerary when it fits, a starter plan when place data is unavailable or incomplete, or an actionable explanation when the available options conflict with the request.
 7. **Revise a plan.** Let the user edit the budget, start time, or available time after generating a plan. Reuse the resolved city, interpreted preferences, and previous stop IDs where available. Keep the stops that still fit and return a complete revised result.
@@ -70,8 +70,8 @@ India is the primary market and acceptance target. The app defaults to India and
 | --- | --- |
 | Access | A signed-out reviewer can complete the flow on desktop or mobile. The form works with a keyboard and has visible loading and field-error states. |
 | Latency | Target a result within 15 seconds under normal demo conditions. Set provider deadlines within that budget and return a usable fallback when a dependency times out. |
-| Cost | Cap a full plan at one model call, one geocode, three Places searches, and two walking route lookups. A revision can use up to three Place Details calls and one targeted Places search, within the same geocode and route limits. Request only the required provider fields. |
-| Data handling | Keep credentials on the server and Maps listing and route details within the request. Carry validated preferences, the app's interpretation, and permitted Place IDs in a signed revision token. Limit application logs to operational status and timing. Display Google Maps and any applicable source attribution on place results. |
+| Cost | A full plan uses one model call and one city geocode. It can verify up to five names, three backup names, and two searches in one nearby area. Check up to four walking legs and two repair legs. The rules fallback can use up to three Places searches and two walking checks. An ordinary revision refreshes up to five saved listings and uses at most one targeted Places search. |
+| Data handling | Keep credentials on the server and Maps listing and route details within the request. Send user preferences to the model. Carry validated preferences, drafted visit durations and reasons, and permitted Place IDs in a signed revision token. Limit application logs to operational status and timing. Display Google Maps and any applicable source attribution on place results. |
 | Reliability | Apply the same time, budget, and constraint checks to AI-assisted and rules-based named itineraries. Allow a valid partial result when an individual lookup fails. |
 
 For assignment evaluation, the Maps Demo Key covers Geocoding v4, Places API (New), and Compute Routes under Google's published daily quotas. Display the provider's walking-route notice with walking results. [Maps Demo Key](https://developers.google.com/maps/billing-and-pricing/demo-key-setup) · [Places policies and attribution](https://developers.google.com/maps/documentation/places/web-service/policies) · [Route travel modes](https://developers.google.com/maps/documentation/routes/reference/rest/v2/RouteTravelMode)
@@ -83,8 +83,8 @@ For assignment evaluation, the Maps Demo Key covers Geocoding v4, Places API (Ne
 | **Preferences** | City text, optional region, country code, budget and currency, local start time, available minutes, mood, interests, and constraints. |
 | **Resolved city** | Canonical city and region, country code, coordinates, and search bounds. The city, region, and country code are returned with a named itinerary. |
 | **Place candidate** | Provider place ID, name, category, address, coordinates, Maps link, operating status, usual Saturday hours, price range or price level, and dietary evidence. Missing provider fields remain unknown. |
-| **Itinerary** | `city`, `currency`, `duration_minutes`, `estimated_cost`, ordered `stops`, and an optional `trade_off`. The city includes `name`, `region` when known, and `country_code`. The numeric `min` and `max` sum the stop ranges, including any entry fee caps in the upper bound. The UI displays listed costs separately from these caps. |
-| **Itinerary stop** | `place_id`, `name`, `address`, `maps_url`, local `start_time` and `end_time`, `walking_minutes_from_previous`, `estimated_cost`, and `why_it_fits`. Walking minutes are zero for the first stop. For a landmark with an unlisted fee, `entry_fee_cap` flags that its cost range from zero to the cap is a budget allowance. |
+| **Itinerary** | `city`, `currency`, `duration_minutes`, `window_start`, `window_end`, `scheduled_minutes`, `estimated_cost`, ordered `stops`, and an optional `trade_off`. Duration is elapsed time from first stop to last stop. Scheduled minutes count visits and walks. The numeric cost bounds include any spending caps, which the UI shows separately from listed prices. |
+| **Itinerary stop** | `place_id`, `name`, `address`, `maps_url`, local `start_time` and `end_time`, `walking_minutes_from_previous`, `estimated_cost`, and `why_it_fits`. Walking minutes are zero for the first stop. `entry_fee_cap` or `meal_budget_cap` flags a budget allowance for an unlisted price. |
 | **Starter outline** | `location` as a display label, `currency`, and ordered `steps`. Each step has an `activity` description, local `start_time` and `end_time`, `spend_cap`, `search_url`, `why_it_fits`, and a list of `checks`. An optional `suggested_place` includes a name and Maps link when a listing is available. |
 | **Revision context** | Validated input snapshot, any available preference interpretation and its source, the previous result type, and available city and stop Place IDs. The server signs this context with a schema version and expiry. |
 | **Trace step** | `step` identifies the function, `status` is `ok`, `warning`, or `error`, and `summary` describes the observed outcome for the user. |
@@ -148,7 +148,7 @@ Every response includes `status` and a `trace` array. The trace can be empty whe
 
 | HTTP | `status` | Additional fields |
 | --- | --- | --- |
-| `200` | `planned` | `plan` is a complete itinerary. `mode` is `ai` or `fallback`, depending on the source of the preference interpretation. Includes a fresh `revision_token`. |
+| `200` | `planned` | `plan` is a verified itinerary. `mode` identifies a GPT draft or the rules fallback. Includes a fresh `revision_token`. |
 | `200` | `starter_plan` | `outline` is a complete starter outline. `reason` is `sparse_data` or `lookup_unavailable`. Includes a fresh `revision_token`. |
 | `200` | `needs_input` | `field` identifies the input to clarify. `question` is a single actionable prompt. Optional `choices` contain a display `label`, `city`, `region` when known, and `country_code`. |
 | `200` | `no_plan` | `field` identifies the input limiting the itinerary. `message` explains the blocker and `next_step` suggests one change. |
@@ -172,11 +172,11 @@ The token carries the merged inputs, any available preference interpretation, th
 flowchart TD
     Form["Next.js planner form"] -->|"Generate"| Validate["FastAPI validates and normalises input"]
     Form -->|"Apply edits"| Revise["Verify token and reuse city, preferences and stop IDs"]
-    Validate --> Context["Resolve city and interpret preferences"]
+    Validate --> Context["Resolve city and draft an ordered itinerary with GPT"]
     Context --> Clarify["Ask one clarifying question"]
-    Context --> Search["Find activities and nearby food"]
+    Context --> Search["Verify named stops and nearby alternatives with Places"]
     Context -->|"City lookup unavailable"| Starter["Return a starter plan"]
-    Search --> Build["Build and check the itinerary"]
+    Search --> Build["Confirm walking legs and schedule the verified visits"]
     Revise -->|"Check prior stops first"| Build
     Build --> Planned["Return the named itinerary"]
     Build -->|"Insufficient listing data"| Starter
@@ -185,9 +185,9 @@ flowchart TD
 
 1. **`parseUserPreferences`** validates the body, normalises the duration to minutes, and applies the country, currency, and start-time defaults.
 2. **`resolveCity`** confirms the place and search area using Google Geocoding v4. Ask for clarification when the result is ambiguous or the city can't be identified. [Geocoding API v4](https://developers.google.com/maps/documentation/geocoding/geocoding-v4-overview)
-3. **`interpretPreferences`** uses one OpenAI Responses API call with structured output to select a pace and up to two activity categories. If the call fails or its output is unusable, use built-in rules based on the supplied preferences. [GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini) · [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
-4. **`findActivities` and `findFood`** use Places Text Search. Search within the resolved city's bounds, then look for food near a suitable activity. Use listing fields for usual opening hours, cost information, and vegetarian evidence. [Places Text Search](https://developers.google.com/maps/documentation/places/web-service/text-search) · [Places data fields](https://developers.google.com/maps/documentation/places/web-service/data-fields)
-5. **`buildItinerary`** picks a compact set of stops. Check up to two walking legs with Routes and include those durations in the schedule. For a landmark with unlisted admission, reserve part of the remaining budget as an entry fee cap. Other stops require a numeric price range in the budget currency or evidence of free entry. If a stop or walking leg fails, try a shorter eligible itinerary. Generate fit explanations from the user's preferences and the selected places' attributes. [Routes API](https://developers.google.com/maps/documentation/routes/compute_route_directions)
+3. **`draftItinerary`** uses structured output from `gpt-5.4-mini` to choose a pace, named stops in order, visit lengths, and nearby backups. If the draft is unavailable, use the built-in rules. [GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini) · [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+4. **`verifyDraftedPlaces`** matches names within the resolved city using Places Text Search. Check usual Saturday hours, vegetarian evidence, and prices. If the draft is short or spread across town, compare nearby alternatives in the strongest walkable area. [Places Text Search](https://developers.google.com/maps/documentation/places/web-service/text-search) · [Places data fields](https://developers.google.com/maps/documentation/places/web-service/data-fields)
+5. **`buildItinerary`** checks the chosen walking legs with Routes and calculates the final local times. Preserve the drafted order where it fits and shorten visits or swap stops within their documented limits. Show any unused time and flag admission or menu prices that need checking. [Routes API](https://developers.google.com/maps/documentation/routes/compute_route_directions)
 
 ### Budget and time revisions
 
@@ -197,7 +197,7 @@ flowchart TD
 | Start time or available time | Confirmed city ID, interpreted preferences, and existing stop IDs. | Fetch usual Saturday hours, check walking times as needed, and move or drop stops so visits and transfers fit the new window. |
 | Budget and time together | The same context in a single revision. | Fetch each candidate's details once per request and check both limits on the same itinerary. |
 
-When reusing a named itinerary, refresh the listing details by Place ID and validate all hard constraints before returning it. Fetch current city metadata by ID if needed. Use the saved pace and categories for budget and time edits, and search for new candidates only after checking the saved options. If a starter outline lacks usable place context, revise its time blocks and spending caps from the edited inputs. The trace shows which inputs were reused and which checks ran.
+When reusing a named itinerary, refresh the listing details by Place ID and validate the updated constraints. Keep the drafted order and visit lengths where they fit. A larger window or budget can bring back saved alternatives. Try one targeted replacement if the saved stops fail. If a drafted itinerary still cannot fit and lookup is available, request a new draft. Starter revisions recalculate time blocks and spending caps from the edited inputs.
 
 ## Starter plan fallback
 

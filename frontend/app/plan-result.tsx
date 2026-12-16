@@ -33,10 +33,20 @@ function SourceCredits({ providers }: { providers: Attribution[] }) {
   );
 }
 
+function minutesBetween(start: string, end: string) {
+  const [startHour, startMinute] = start.split(":").map(Number);
+  const [endHour, endMinute] = end.split(":").map(Number);
+  return (endHour - startHour) * 60 + endMinute - startMinute;
+}
+
 function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: boolean }) {
   const entryBudget = plan.stops.reduce((total, stop) => total + (stop.entry_fee_cap ?? 0), 0);
-  const hasListedCosts = plan.stops.some((stop) => stop.entry_fee_cap === undefined);
-  const listedCosts = { min: plan.estimated_cost.min, max: plan.estimated_cost.max - entryBudget };
+  const mealBudget = plan.stops.reduce((total, stop) => total + (stop.meal_budget_cap ?? 0), 0);
+  const reservedBudget = entryBudget + mealBudget;
+  const hasListedCosts = plan.stops.some((stop) => stop.entry_fee_cap === undefined && stop.meal_budget_cap === undefined);
+  const listedCosts = { min: plan.estimated_cost.min, max: plan.estimated_cost.max - reservedBudget };
+  const lastStop = plan.stops.at(-1);
+  const remaining = lastStop && plan.window_end ? minutesBetween(lastStop.end_time, plan.window_end) : 0;
   return (
     <>
       <div className="result-top">
@@ -48,39 +58,56 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
       </div>
       <dl className="summary-grid">
         <div>
-          <dt>{entryBudget ? "Listed costs" : "Estimated spend"}</dt>
+          <dt>{reservedBudget ? "Listed costs" : "Estimated spend"}</dt>
           <dd>{hasListedCosts ? costRange(listedCosts, plan.currency) : "Pending"}</dd>
         </div>
-        <div><dt>Outing length</dt><dd>{durationLabel(plan.duration_minutes)}</dd></div>
+        <div>
+          <dt>{plan.scheduled_minutes === undefined ? "Outing length" : "Planned time"}</dt>
+          <dd>{durationLabel(plan.scheduled_minutes ?? plan.duration_minutes)}</dd>
+        </div>
         <div><dt>Stops</dt><dd>{plan.stops.length}</dd></div>
       </dl>
+      {plan.window_start && plan.window_end && (
+        <p className="result-note">{plan.window_start}–{plan.window_end} Saturday window. Planned time includes visits and walks.</p>
+      )}
       <ol className="timeline">
-        {plan.stops.map((stop, index) => (
-          <li key={stop.place_id}>
-            <span className="timeline-index" aria-hidden="true">{index + 1}</span>
-            {stop.walking_minutes_from_previous > 0 && (
-              <p className="walk-note">{stop.walking_minutes_from_previous} min walk from the last stop</p>
-            )}
-            <div className="stop-meta">
-              <span>{stop.start_time}–{stop.end_time}</span>
-              <span>{stop.entry_fee_cap === undefined
-                ? costRange(stop.estimated_cost, plan.currency)
-                : `${money(stop.entry_fee_cap, plan.currency)} entry cap`}
-              </span>
-            </div>
-            <h3>{stop.name}</h3>
-            <p className="address">{stop.address}</p>
-            <p>{stop.why_it_fits}</p>
-            <div className="stop-links">
-              <a href={stop.maps_url} target="_blank" rel="noreferrer">Open in Maps ↗</a>
-              {stop.source_url && <a href={stop.source_url} target="_blank" rel="noreferrer">Place details ↗</a>}
-            </div>
-            <SourceCredits providers={stop.attributions} />
-          </li>
-        ))}
+        {plan.stops.map((stop, index) => {
+          const previousEnd = plan.stops[index - 1]?.end_time ?? plan.window_start;
+          const gap = previousEnd ? minutesBetween(previousEnd, stop.start_time) - stop.walking_minutes_from_previous : 0;
+          let cost = costRange(stop.estimated_cost, plan.currency);
+          if (stop.entry_fee_cap !== undefined) cost = `${money(stop.entry_fee_cap, plan.currency)} entry cap`;
+          if (stop.meal_budget_cap !== undefined) cost = `${money(stop.meal_budget_cap, plan.currency)} meal cap`;
+          return (
+            <li key={stop.place_id}>
+              <span className="timeline-index" aria-hidden="true">{index + 1}</span>
+              {stop.walking_minutes_from_previous > 0 && (
+                <p className="walk-note">{stop.walking_minutes_from_previous} min walk from the last stop</p>
+              )}
+              {gap > 0 && <p className="walk-note">{durationLabel(gap)} of flexible time before this visit</p>}
+              <div className="stop-meta">
+                <span>{stop.start_time}–{stop.end_time}</span>
+                <span>{cost}</span>
+              </div>
+              <h3>{stop.name}</h3>
+              <p className="address">{stop.address}</p>
+              <p>{stop.why_it_fits}</p>
+              <div className="stop-links">
+                <a href={stop.maps_url} target="_blank" rel="noreferrer">Open in Maps ↗</a>
+                {stop.source_url && <a href={stop.source_url} target="_blank" rel="noreferrer">Place details ↗</a>}
+              </div>
+              <SourceCredits providers={stop.attributions} />
+            </li>
+          );
+        })}
       </ol>
+      {remaining > 0 && (
+        <p className="result-note">{durationLabel(remaining)} of flexible time after the last stop, until {plan.window_end}.</p>
+      )}
       {entryBudget > 0 && (
         <p className="result-note">This plan sets aside {money(entryBudget, plan.currency)} of your budget for entry fees to check.</p>
+      )}
+      {mealBudget > 0 && (
+        <p className="result-note">This plan sets aside {money(mealBudget, plan.currency)} for meals with prices to check.</p>
       )}
       {plan.trade_off && <p className="result-note">{plan.trade_off}</p>}
       {preferQuiet && <p className="result-note">Crowd levels are unverified. The planner favours quieter types of activities where possible.</p>}
