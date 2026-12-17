@@ -1,23 +1,54 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import PlanResult from "./plan-result";
+import PlanResult, { ClarificationPrompt } from "./plan-result";
 import { createPlan, emptyForm, revisePlan, revisionEdits, toRequest } from "./plan-api";
-import type { CityChoice, PlannerForm, PlanRequest, PlanResponse } from "./plan-api";
+import type { CityChoice, ClarificationField, PlannerForm, PlanRequest, PlanResponse } from "./plan-api";
+
+type PlanFeedback = Exclude<PlanResponse, { status: "planned" | "starter_plan" }>;
+
+function focusInput(input: HTMLElement | null | undefined) {
+  if (!input) return false;
+  const details = input.closest("details");
+  if (details) details.open = true;
+  input.focus();
+  return true;
+}
 
 export default function Page() {
   const [form, setForm] = useState<PlannerForm>(emptyForm);
   const [result, setResult] = useState<PlanResponse | null>(null);
   const [accepted, setAccepted] = useState<{ request: PlanRequest; token: string } | null>(null);
-  const [revisionFeedback, setRevisionFeedback] = useState<PlanResponse | null>(null);
+  const [revisionFeedback, setRevisionFeedback] = useState<PlanFeedback | null>(null);
   const [busy, setBusy] = useState(false);
   const [revising, setRevising] = useState(false);
   const [preferQuiet, setPreferQuiet] = useState(false);
+  const formRef = useRef<HTMLFormElement>(null);
   const resultRef = useRef<HTMLElement>(null);
   const feedback = revisionFeedback ?? result;
-  const fieldErrors = feedback?.status === "invalid_input" ? feedback.field_errors : {};
+  const fieldErrors = new Map<string, string>();
+  if (feedback?.status === "invalid_input") {
+    for (const [path, message] of Object.entries(feedback.field_errors)) {
+      const [field] = path.replace(/^changes\./, "").split(".");
+      if (!fieldErrors.has(field)) fieldErrors.set(field, message);
+    }
+  }
   const canRevise = Boolean(accepted && revisionEdits(accepted.request, toRequest(form)));
+
+  useEffect(() => {
+    if (!feedback || busy) return;
+    if (feedback.status === "invalid_input") {
+      const invalidField = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
+      if (focusInput(invalidField)) return;
+    }
+    if (feedback.status === "needs_input") {
+      resultRef.current?.querySelector<HTMLElement>("[data-clarification]")?.focus();
+    } else if (window.matchMedia("(max-width: 760px)").matches) {
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      resultRef.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+    }
+  }, [busy, feedback]);
 
   function setField<Key extends keyof PlannerForm>(key: Key, value: PlannerForm[Key]) {
     setForm((previous) => ({ ...previous, [key]: value }));
@@ -50,7 +81,7 @@ export default function Page() {
         setResult(response);
       }
     } catch {
-      const error: PlanResponse = {
+      const error: PlanFeedback = {
         status: "server_error",
         message: "The planner service is temporarily unreachable. Try again in a moment.",
         trace: [],
@@ -62,10 +93,6 @@ export default function Page() {
       }
     } finally {
       setBusy(false);
-      if (window.matchMedia("(max-width: 760px)").matches) {
-        const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        requestAnimationFrame(() => resultRef.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" }));
-      }
     }
   }
 
@@ -76,7 +103,11 @@ export default function Page() {
       region: choice.region ?? "",
       country_code: choice.country_code,
     }));
-    document.getElementById("city")?.focus();
+    focusInput(document.getElementById("city"));
+  }
+
+  function editClarification(field: ClarificationField) {
+    focusInput(document.getElementById(field === "constraints" ? "other_constraints" : "region"));
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -85,12 +116,12 @@ export default function Page() {
   }
 
   function errorFor(key: string) {
-    const error = fieldErrors[key] ?? fieldErrors["changes." + key];
+    const error = fieldErrors.get(key);
     return error && <span className="field-error" id={key + "-error"}>{error}</span>;
   }
 
   function errorAttributes(key: string) {
-    const error = fieldErrors[key] ?? fieldErrors["changes." + key];
+    const error = fieldErrors.get(key);
     return { "aria-invalid": Boolean(error), "aria-describedby": error ? key + "-error" : undefined };
   }
 
@@ -110,12 +141,12 @@ export default function Page() {
         <div className="workspace">
           <section className="panel form-panel" aria-labelledby="preferences-heading">
             <h2 id="preferences-heading">Your preferences</h2>
-            <form onSubmit={submit}>
+            <form ref={formRef} onSubmit={submit}>
               <label htmlFor="city">City</label>
               <input id="city" required value={form.city} onChange={(event) => setField("city", event.target.value)} {...errorAttributes("city")} />
               {errorFor("city")}
 
-              <details className="location-options" open={Boolean(fieldErrors.region || fieldErrors.country_code || fieldErrors.currency) || undefined}>
+              <details className="location-options">
                 <summary>State, country and currency</summary>
                 <label htmlFor="region">State or region <span className="optional">optional</span></label>
                 <input id="region" value={form.region} onChange={(event) => setField("region", event.target.value)} {...errorAttributes("region")} />
@@ -182,16 +213,16 @@ export default function Page() {
 
           <section ref={resultRef} className="panel result-panel" aria-labelledby="result-heading" aria-busy={busy}>
             {revisionFeedback && (
-              <div className="revision-feedback" role="alert">
-                {fieldErrors.revision_token ?? ("question" in revisionFeedback
-                  ? revisionFeedback.question
-                  : "message" in revisionFeedback
-                    ? revisionFeedback.message
-                    : "Check your edits and try again.")}
+              <div className="revision-feedback">
+                {revisionFeedback.status === "needs_input" ? (
+                  <ClarificationPrompt result={revisionFeedback} onChooseCity={chooseCity} onEditField={editClarification} />
+                ) : (
+                  <p role="alert">{fieldErrors.get("revision_token") ?? revisionFeedback.message}</p>
+                )}
                 {revisionFeedback.status === "no_plan" && <p>{revisionFeedback.next_step}</p>}
               </div>
             )}
-            <PlanResult result={result} busy={busy} preferQuiet={preferQuiet} onChooseCity={chooseCity} />
+            <PlanResult result={result} busy={busy} preferQuiet={preferQuiet} onChooseCity={chooseCity} onEditField={editClarification} />
           </section>
         </div>
       </main>

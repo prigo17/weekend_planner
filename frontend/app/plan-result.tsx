@@ -1,5 +1,5 @@
 import { costRange, durationLabel, money } from "./plan-api";
-import type { Attribution, CityChoice, FallbackReason, Itinerary, PlanResponse, StarterOutline, StarterReason, TraceStep } from "./plan-api";
+import type { Attribution, CityChoice, ClarificationField, FallbackReason, Itinerary, PlanResponse, StarterOutline, StarterReason, TraceStep } from "./plan-api";
 
 const fallbackMessages: Record<FallbackReason, string> = {
   places_quota_exhausted: "Google Places reached its daily search limit. Generate a fresh plan after the midnight Pacific reset to verify more places.",
@@ -217,16 +217,38 @@ function StarterCard({ outline, reason }: { outline: StarterOutline; reason: Sta
   );
 }
 
+export function ClarificationPrompt({ result, onChooseCity, onEditField }: {
+  result: Extract<PlanResponse, { status: "needs_input" }>;
+  onChooseCity: (choice: CityChoice) => void;
+  onEditField: (field: ClarificationField) => void;
+}) {
+  return (
+    <>
+      <p data-clarification tabIndex={-1}>{result.question}</p>
+      {result.choices?.map((choice) => (
+        <button className="button secondary choice" key={choice.label} type="button" onClick={() => onChooseCity(choice)}>
+          {choice.label}
+        </button>
+      ))}
+      <button className="button secondary choice" type="button" onClick={() => onEditField(result.field)}>
+        {result.field === "constraints" ? "Edit constraint" : "Edit location"}
+      </button>
+    </>
+  );
+}
+
 export default function PlanResult({
   result,
   busy,
   preferQuiet,
   onChooseCity,
+  onEditField,
 }: {
   result: PlanResponse | null;
   busy: boolean;
   preferQuiet: boolean;
   onChooseCity: (choice: CityChoice) => void;
+  onEditField: (field: ClarificationField) => void;
 }) {
   if (!result) {
     return (
@@ -250,12 +272,7 @@ export default function PlanResult({
       content = (
         <>
           <h2 id="result-heading">One detail to confirm</h2>
-          <p>{result.question}</p>
-          {result.choices?.map((choice) => (
-            <button className="button secondary choice" key={choice.label} onClick={() => onChooseCity(choice)}>
-              {choice.label}
-            </button>
-          ))}
+          <ClarificationPrompt result={result} onChooseCity={onChooseCity} onEditField={onEditField} />
         </>
       );
       break;

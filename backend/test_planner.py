@@ -111,6 +111,20 @@ class FullPlanTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 400)
                 self.assertIn(field, response.json()["field_errors"])
 
+    async def test_full_plan_errors_explain_how_to_correct_the_input(self):
+        for changes, field, message in (
+            ({"available_time": "29 minutes"}, "available_time", "Choose a duration from 30 minutes to 12 hours."),
+            ({"available_time": "26 hours"}, "available_time", "Choose a duration from 30 minutes to 12 hours."),
+            ({"available_time": "4 hours", "start_time": "23:00"}, "available_time", "Choose a start and duration that finish by Saturday midnight."),
+            ({"country_code": "1N"}, "country_code", "Enter a two-letter country code, such as IN."),
+            ({"currency": "IN"}, "currency", "Enter a three-letter currency code, such as INR."),
+            ({"budget": -1}, "budget", "Enter a whole-number budget of zero or more."),
+        ):
+            with self.subTest(changes=changes):
+                response = await self.plan(**changes)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["field_errors"][field], message)
+
     async def test_malformed_json_returns_normal_error_shape(self):
         response = await self.client.post("/api/plan", content="{", headers={"content-type": "application/json"})
         self.assertEqual(response.status_code, 400)

@@ -56,7 +56,8 @@ FastAPI derives a revision signing key from the configured server-side provider 
 - With live providers, try **Udaipur** for four hours and **Jaipur** for six hours from 10:00. Use interests such as food, walks and monuments, select vegetarian, and ask for scenic stops followed by lunch. Check the named visits, confirmed walks, listed prices or spending caps, and flexible time within the window.
 - On each city's result, lower the budget from ₹2,000 to ₹1,500 and select **Revise plan**. Then shorten the window and revise again. Check the spending and time limits, and look for the saved context and refreshed stops in the trace.
 - Try **Udupi** with the keys unset to exercise the starter time blocks, spending caps, and local search links.
-- Enter a four-hour duration with a 23:00 start. Check that the form shows a field error and preserves the last accepted itinerary and your edits.
+- Change an existing plan's duration to `26 hours`. Check that **Available time** receives focus, the message gives the accepted range, and the itinerary and edits are preserved. A four-hour window starting at 23:00 should instead explain the Saturday midnight boundary.
+- Enter `step-free throughout` as a constraint. Check that the clarification keeps your inputs and **Edit constraint** returns focus to the constraint field. For an ambiguous city, check that the choices are available and **Edit location** opens the state or region input.
 
 Run the API tests, frontend build and type checks from the repository root.
 
@@ -236,7 +237,7 @@ A starter plan gives the user time blocks that fit their Saturday window, search
 | Bangalore assignment example | Submitting the assignment inputs through the form returns a `planned` result with named Bengaluru stops between 10:00 and 14:00 local time and an estimated upper cost of at most ₹2,000. Food stops have vegetarian evidence, crowd levels are marked unverified, and each stop explains its fit. The trace shows at least three executed functions. |
 | Jaipur sightseeing and lunch | For six hours from 10:00, look for walkable landmarks before a vegetarian lunch. Show any unlisted entry fees with separate caps. The listed upper spend and fee caps together stay within budget. |
 | Mumbai, Jaipur, and Udupi | Each lookup uses the requested city. Named results use nearby places and show walking time. Sparse data yields a clearly labelled starter plan. |
-| Invalid duration or ambiguous city | An invalid duration produces a field error. An ambiguous city produces one clarification prompt. Both preserve the user's other inputs. |
+| Invalid duration or ambiguous city | The first invalid field receives focus and shows an actionable message. A location clarification offers city choices and an edit action. Both preserve the user's other inputs. |
 | Model timeout | A rules-based named itinerary is returned when the place and route data supports one. Its trace records the model timeout. |
 | Maps outage or sparse listings | A starter outline stays within the time window, keeps suggested spend caps within budget, and links to local searches. |
 | Known options exceed a hard limit | The result identifies the blocking input and suggests one adjustment. |

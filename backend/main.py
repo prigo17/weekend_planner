@@ -23,6 +23,12 @@ from revisions import (
 logger = logging.getLogger(__name__)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
+FORMAT_HINTS = {
+    "country_code": "Enter a two-letter country code, such as IN.",
+    "currency": "Enter a three-letter currency code, such as INR.",
+    "start_time": "Choose a start time between 00:00 and 23:59.",
+}
+
 
 def field_errors(error, *, prefix: str = "") -> dict[str, str]:
     fields = {}
@@ -33,7 +39,15 @@ def field_errors(error, *, prefix: str = "") -> dict[str, str]:
         field = ".".join(str(part) for part in path) or "_request"
         if problem["type"] == "json_invalid":
             field = "_request"
-        fields.setdefault(prefix + field, problem["msg"].removeprefix("Value error, "))
+        name = field.removeprefix("changes.").partition(".")[0]
+        message = problem["msg"].removeprefix("Value error, ")
+        if name == "available_time" and problem["type"] in {"greater_than_equal", "less_than_equal"}:
+            message = "Choose a duration from 30 minutes to 12 hours."
+        elif name == "budget" and problem["type"] in {"int_type", "greater_than_equal"}:
+            message = "Enter a whole-number budget of zero or more."
+        elif problem["type"] == "string_pattern_mismatch":
+            message = FORMAT_HINTS.get(name, message)
+        fields.setdefault(prefix + field, message)
     return fields
 
 

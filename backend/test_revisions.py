@@ -119,3 +119,14 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 400)
                 self.assertIn(field, response.json()["field_errors"])
         self.assertEqual((await self.revise(token, {"budget": 1600})).status_code, 200)
+
+    async def test_invalid_revision_explains_the_duration_limit_and_can_be_corrected(self):
+        token = (await self.fresh())["revision_token"]
+        invalid = await self.revise(token, {"available_time": "26 hours"})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json()["field_errors"], {
+            "changes.available_time": "Choose a duration from 30 minutes to 12 hours.",
+        })
+        corrected = await self.revise(token, {"available_time": "3 hours"})
+        self.assertEqual(corrected.status_code, 200)
+        self.assertEqual(corrected.json()["plan"]["window_end"], "13:00")
