@@ -75,13 +75,15 @@ type StarterStep = {
   suggested_place?: { name: string; maps_url: string; attributions: Attribution[] };
 };
 
-export type StarterOutline = { location: string; currency: string; steps: StarterStep[] };
+export type StarterReason = "sparse_data" | "lookup_unavailable" | "lookup_timeout" | "places_quota_exhausted";
+export type FallbackReason = StarterReason | "model_timeout";
+export type StarterOutline = { location: string; currency: string; steps: StarterStep[]; source?: "ai" };
 export type CityChoice = { label: string; city: string; region?: string; country_code: string };
 export type PlanEdits = Partial<Pick<PlanRequest, "budget" | "start_time" | "available_time">>;
 
 export type PlanResponse = { trace: TraceStep[] } & (
-  | { status: "planned"; plan: Itinerary; mode: "ai" | "fallback"; revision_token: string }
-  | { status: "starter_plan"; outline: StarterOutline; reason: "sparse_data" | "lookup_unavailable"; revision_token: string }
+  | { status: "planned"; plan: Itinerary; mode: "ai" | "fallback"; fallback_reason?: FallbackReason; revision_token: string }
+  | { status: "starter_plan"; outline: StarterOutline; reason: StarterReason; revision_token: string }
   | { status: "needs_input"; field: string; question: string; choices?: CityChoice[] }
   | { status: "no_plan"; field: string; message: string; next_step: string }
   | { status: "invalid_input"; message: string; field_errors: Record<string, string> }

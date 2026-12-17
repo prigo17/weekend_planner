@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from catalog import maps_search
-from models import Attribution, Category, City, ItineraryDraft, MAX_DRAFT_STOPS, Place, PlanRequest
+from models import Attribution, Category, City, ItineraryDraft, MAX_DRAFT_STOPS, Place, PlanRequest, StarterReason
 
 
 PLACE_FIELDS = (
@@ -30,6 +30,7 @@ PLACE_FIELDS = (
     "attributions",
 )
 GEOCODE_FIELDS = ("placeId", "types", "addressComponents", "viewport")
+PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 GEOCODE_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
 PLACES_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
 ROUTES_TIMEOUT = httpx.Timeout(3.0, connect=6.0)
@@ -41,6 +42,27 @@ VISIT_MINUTES = {"park": 45, "museum": 60, "books": 40, "music": 40, "market": 4
 
 class ProviderUnavailable(Exception):
     pass
+
+
+class ProviderTimeout(ProviderUnavailable):
+    pass
+
+
+def daily_places_quota_reached(response: httpx.Response) -> bool:
+    if response.status_code != 429:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    return isinstance(details, list) and any(
+        isinstance(detail, dict)
+        and isinstance(metadata := detail.get("metadata"), dict)
+        and metadata.get("quota_limit") == "SearchTextRequestPerDayPerProject"
+        for detail in details
+    )
 
 
 def point_in_week(point: dict) -> int:
@@ -203,10 +225,20 @@ class GoogleMaps:
     def __init__(self, client: httpx.AsyncClient, api_key: str):
         self.client = client
         self.api_key = api_key
+        self.places_quota_exhausted = False
+        self.lookup_timed_out = False
+
+    @property
+    def lookup_issue(self) -> StarterReason | None:
+        if self.places_quota_exhausted:
+            return "places_quota_exhausted"
+        return "lookup_timeout" if self.lookup_timed_out else None
 
     async def request(
         self, method: str, url: str, fields: str, *, timeout: float | httpx.Timeout = 3, **kwargs
     ) -> dict:
+        if url == PLACES_SEARCH_URL and self.places_quota_exhausted:
+            raise ProviderUnavailable("Google Places daily Text Search quota reached")
         try:
             response = await self.client.request(
                 method,
@@ -217,6 +249,13 @@ class GoogleMaps:
             )
             response.raise_for_status()
             data = response.json()
+        except httpx.TimeoutException as error:
+            self.lookup_timed_out = True
+            raise ProviderTimeout("Google Maps lookup timed out") from error
+        except httpx.HTTPStatusError as error:
+            if url == PLACES_SEARCH_URL and daily_places_quota_reached(error.response):
+                self.places_quota_exhausted = True
+            raise ProviderUnavailable("Google Maps lookup failed") from error
         except (httpx.HTTPError, ValueError) as error:
             raise ProviderUnavailable("Google Maps lookup failed") from error
         if not isinstance(data, dict):
@@ -272,7 +311,7 @@ class GoogleMaps:
             body["locationRestriction"] = {"rectangle": bounds}
         data = await self.request(
             "POST",
-            "https://places.googleapis.com/v1/places:searchText",
+            PLACES_SEARCH_URL,
             ",".join("places." + field for field in PLACE_FIELDS),
             timeout=PLACES_TIMEOUT,
             json=body,
@@ -380,6 +419,8 @@ class OpenAIPlanner:
                     for part in item.get("content", []):
                         if part.get("type") == "output_text":
                             return ItineraryDraft.model_validate_json(part["text"])
+        except httpx.TimeoutException as error:
+            raise ProviderTimeout("Itinerary drafting timed out") from error
         except (httpx.HTTPError, KeyError, ValueError, AttributeError) as error:
             raise ProviderUnavailable("Itinerary drafting failed") from error
         raise ProviderUnavailable("Itinerary draft was incomplete")

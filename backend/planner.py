@@ -34,7 +34,7 @@ from models import (
     Visit,
     clock,
 )
-from providers import GoogleMaps, Providers, ProviderUnavailable
+from providers import GoogleMaps, Providers, ProviderTimeout, ProviderUnavailable
 
 
 ACTIVITY_TERMS = {
@@ -74,6 +74,7 @@ class PlanningRun:
     city: City | None = None
     candidates: tuple[Place, ...] = ()
     drafted: bool = False
+    starter_draft: ItineraryDraft | None = None
 
 
 def add_trace(trace: list[TraceStep], step: str, summary: str, status="ok") -> None:
@@ -379,6 +380,47 @@ def render_itinerary(
     )
 
 
+def draft_starter_steps(request: PlanRequest, draft: ItineraryDraft, location: str) -> list[StarterStep]:
+    blocks = []
+    seen = set()
+    cursor = request.start
+    lunch = requests_lunch(request)
+    for stop in draft.stops:
+        name = stop.name.casefold()
+        meal = stop.category == "food"
+        if name in seen or (meal and request.budget == 0):
+            continue
+        start = max(cursor, LUNCH_START) if meal and lunch else cursor
+        end = min(start + stop.visit_minutes, request.end)
+        if end - start < 15:
+            continue
+        blocks.append((stop, start, end))
+        seen.add(name)
+        cursor = end + 15
+
+    if not blocks:
+        return []
+    cap = request.budget // len(blocks)
+    vegetarian = bool(normalized_constraints(request) & VEGETARIAN)
+    steps = []
+    for stop, start, end in blocks:
+        checks = ["Confirm Saturday opening hours and prices within this spending cap."]
+        if steps:
+            checks.append("Check travel time from the previous stop.")
+        if vegetarian and stop.category == "food":
+            checks.append("Confirm the menu has vegetarian options.")
+        steps.append(StarterStep(
+            activity=stop.name,
+            start_time=clock(start),
+            end_time=clock(end),
+            spend_cap=cap,
+            search_url=maps_search(f"{stop.name} in {location}"),
+            why_it_fits=stop.reason,
+            checks=checks,
+        ))
+    return steps
+
+
 def starter_plan(
     request: PlanRequest,
     intent: Intent,
@@ -386,10 +428,19 @@ def starter_plan(
     reason: StarterReason = "lookup_unavailable",
     city: City | None = None,
     suggestions: tuple[Place, ...] = (),
+    *,
+    draft: ItineraryDraft | None = None,
 ) -> StarterPlan:
     location = city.label if city else ", ".join(
         part for part in (request.city, request.region, request.country_code) if part
     )
+    if draft and (draft_steps := draft_starter_steps(request, draft, location)):
+        add_trace(trace, "build_starter_plan", "Used the AI draft for suggested stops, time blocks and spending caps.", "warning")
+        return StarterPlan(
+            outline=StarterOutline(location=location, currency=request.currency or "INR", steps=draft_steps, source="ai"),
+            reason=reason,
+            trace=trace,
+        )
     category = intent.activities[0]
     include_food = request.budget > 0 and request.available_time >= 90
     activity_minutes = min(60, request.available_time - 45) if include_food else min(60, request.available_time)
@@ -470,13 +521,15 @@ def show_no_plan(
     return NoPlan(field=field, message=message, next_step=next_step, trace=trace)
 
 
-async def draft_itinerary(request: PlanRequest, providers: Providers) -> ItineraryDraft | None:
-    if providers.ai and providers.maps:
+async def draft_itinerary(request: PlanRequest, providers: Providers) -> tuple[ItineraryDraft | None, bool]:
+    if providers.ai:
         try:
-            return await providers.ai.draft(request)
+            return await providers.ai.draft(request), False
+        except ProviderTimeout:
+            return None, True
         except ProviderUnavailable:
             pass
-    return None
+    return None, False
 
 
 def draft_intent(draft: ItineraryDraft, request: PlanRequest) -> Intent:
@@ -521,7 +574,7 @@ async def live_candidates(
     add_trace(trace, "find_activities", activity_summary, "warning" if activities_failed else "ok")
     food = []
     food_failed = False
-    if request.budget > 0 and (
+    if not maps.places_quota_exhausted and request.budget > 0 and (
         request.available_time >= 90 or "food" in interest_categories(request) or requests_lunch(request)
     ):
         query = "vegetarian restaurants" if normalized_constraints(request) & VEGETARIAN else "cafés and restaurants"
@@ -571,7 +624,7 @@ async def verify_draft_places(
     missing = [index for index, place in enumerate(places) if place is None]
     missing.sort(key=lambda index: draft.stops[index].category != "food")
     backups = [index for index in missing if draft.stops[index].backup and draft.stops[index].backup != draft.stops[index].name]
-    attempted = backups[:MAX_BACKUP_SEARCHES]
+    attempted = [] if maps.places_quota_exhausted else backups[:MAX_BACKUP_SEARCHES]
     replacements = await asyncio.gather(*(
         match(draft.stops[index], draft.stops[index].backup, alternative_reason) for index in attempted
     ))
@@ -581,7 +634,7 @@ async def verify_draft_places(
 
     verified = ordered_draft_places(places)
     estimate = choose_visits(verified, request, intent, shortlist_walk, drafted=True)
-    if verified and scheduled_minutes(estimate) < request.available_time * 0.85 and (
+    if not maps.places_quota_exhausted and verified and scheduled_minutes(estimate) < request.available_time * 0.85 and (
         len(estimate) < len(draft.stops) or len(draft.stops) >= 3
     ):
         repaired, repair_failed = await repair_draft_area(maps, city, request, draft, places)
@@ -747,16 +800,21 @@ async def build_plan(
     preferred: tuple[str, ...] = (),
     *,
     drafted: bool = False,
+    starter_draft: ItineraryDraft | None = None,
 ) -> PlanResult:
     documented, eligible = candidates_for(places, request)
     visits = choose_visits(eligible, request, intent, shortlist_walk, preferred, drafted=drafted)
     if maps:
         visits = await verify_live_visits(visits, eligible, request, intent, maps, trace, preferred, drafted=drafted)
+    lookup_issue = maps.lookup_issue if maps else None
+    if lookup_issue == "places_quota_exhausted":
+        add_trace(trace, "places_search_limit", "Google Places reached its daily limit. Stopped additional Text Search requests.", "warning")
+    reason = lookup_issue or ("lookup_unavailable" if lookup_failed else "sparse_data")
+    draft = starter_draft if reason != "sparse_data" else None
     if visits and request.available_time >= 90 and "sightseeing" in intent.activities and all(
         visit.place.category == "food" for visit in visits
     ):
-        reason = "lookup_unavailable" if lookup_failed else "sparse_data"
-        return starter_plan(request, intent, trace, reason, city, tuple(places))
+        return starter_plan(request, intent, trace, reason, city, tuple(places), draft=draft)
     if visits:
         if any(visit.place.price is None and visit.place.category != "food" for visit in visits):
             add_trace(trace, "check_entry_fees", "Reserved part of the budget for entry fees to confirm.", "warning")
@@ -764,15 +822,15 @@ async def build_plan(
             add_trace(trace, "check_meal_budget", "Set a spending cap for a meal with unlisted prices.", "warning")
         count = len(visits)
         add_trace(trace, "build_itinerary", f"Checked hours, budget and walking time for {count} {'stop' if count == 1 else 'stops'}.")
-        return Planned(plan=render_itinerary(visits, city, request, intent), mode=mode, trace=trace)
-    if lookup_failed or not places or len(documented) < len(places):
-        reason = "lookup_unavailable" if lookup_failed else "sparse_data"
-        return starter_plan(request, intent, trace, reason, city, tuple(places))
+        return Planned(plan=render_itinerary(visits, city, request, intent), mode=mode, trace=trace, fallback_reason=lookup_issue)
+    if lookup_issue or lookup_failed or not places or len(documented) < len(places):
+        return starter_plan(request, intent, trace, reason, city, tuple(places), draft=draft)
     return show_no_plan(request, documented, eligible, trace)
 
 
 async def demo_plan(
-    request: PlanRequest, intent: Intent, mode: PlanMode, city: City, trace: list[TraceStep]
+    request: PlanRequest, intent: Intent, mode: PlanMode, city: City, trace: list[TraceStep],
+    reason: StarterReason = "lookup_unavailable",
 ) -> PlanningRun:
     add_trace(trace, "resolve_demo_city", f"Resolved {city.label} using the demo catalogue.")
     activities = [place for place in DEMO_PLACES if place.category != "food"]
@@ -780,6 +838,8 @@ async def demo_plan(
     add_trace(trace, "find_activities", f"Found {len(activities)} activity in the Bengaluru demo catalogue.")
     add_trace(trace, "find_food", f"Found {len(food)} food stop in the Bengaluru demo catalogue.")
     result = await build_plan(request, intent, mode, city, activities + food, trace)
+    if isinstance(result, Planned):
+        result.fallback_reason = reason
     return PlanningRun(result, intent, mode, city, DEMO_PLACES)
 
 
@@ -789,7 +849,7 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
     if clarification := validate_constraints(request, trace):
         return PlanningRun(clarification)
 
-    draft, cities = await asyncio.gather(
+    (draft, model_timed_out), cities = await asyncio.gather(
         draft_itinerary(request, providers),
         resolve_city(request, providers),
     )
@@ -801,15 +861,23 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
             name for name, provider in (("OpenAI", providers.ai), ("Google Maps", providers.maps)) if provider is None
         ]
         cause = "The AI draft was unavailable."
-        if missing:
+        if model_timed_out:
+            cause = "The AI draft timed out."
+        elif missing:
             cause = f"Backend credentials are missing for {' and '.join(missing)}."
         add_trace(trace, "draft_itinerary", f"{cause} Used the built-in planning rules.", "warning")
     demo = demo_city_for(request)
     if cities is None:
-        add_trace(trace, "resolve_city", "Live city lookup is unavailable for this request.", "warning")
+        lookup_issue = providers.maps.lookup_issue if providers.maps else None
+        reason = lookup_issue or "lookup_unavailable"
+        message = "Live city lookup timed out." if reason == "lookup_timeout" else "Live city lookup is unavailable for this request."
+        add_trace(trace, "resolve_city", message, "warning")
+        if draft:
+            result = starter_plan(request, intent, trace, reason, draft=draft)
+            return PlanningRun(result, intent, starter_draft=draft)
         if demo:
-            return await demo_plan(request, intent, "fallback", demo, trace)
-        return PlanningRun(starter_plan(request, intent, trace), intent)
+            return await demo_plan(request, intent, "fallback", demo, trace, reason)
+        return PlanningRun(starter_plan(request, intent, trace, reason), intent)
 
     if len(cities) != 1:
         add_trace(trace, "resolve_city", "City lookup needs a more specific location.", "warning")
@@ -832,12 +900,24 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
     if draft:
         drafted_intent = draft_intent(draft, request)
         places, lookup_failed = await verify_draft_places(providers.maps, city, request, draft, drafted_intent, trace)
-        result = await build_plan(request, drafted_intent, "ai", city, places, trace, providers.maps, lookup_failed, drafted=True)
+        result = await build_plan(
+            request, drafted_intent, "ai", city, places, trace, providers.maps, lookup_failed,
+            drafted=True, starter_draft=draft,
+        )
         if result.status == "planned":
             return PlanningRun(result, drafted_intent, "ai", city, tuple(places), drafted=True)
+        if providers.maps.places_quota_exhausted and isinstance(result, StarterPlan):
+            return PlanningRun(result, drafted_intent, city=city, starter_draft=draft)
         add_trace(trace, "use_fallback_planner", "The drafted route could not be verified. Checked other local listings.", "warning")
     places, lookup_failed = await live_candidates(providers.maps, city, request, intent, trace)
-    result = await build_plan(request, intent, "fallback", city, places, trace, providers.maps, lookup_failed)
-    if result.status == "starter_plan" and demo:
-        return await demo_plan(request, intent, "fallback", demo, trace)
+    result = await build_plan(
+        request, intent, "fallback", city, places, trace, providers.maps, lookup_failed, starter_draft=draft,
+    )
+    if isinstance(result, StarterPlan):
+        if draft and result.reason != "sparse_data":
+            return PlanningRun(result, intent, city=city, starter_draft=draft)
+        if demo:
+            return await demo_plan(request, intent, "fallback", demo, trace, result.reason)
+    if isinstance(result, Planned) and model_timed_out and not result.fallback_reason:
+        result.fallback_reason = "model_timeout"
     return PlanningRun(result, intent, city=city, candidates=tuple(places))

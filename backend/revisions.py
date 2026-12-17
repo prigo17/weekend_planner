@@ -15,7 +15,9 @@ from catalog import DEMO_PLACES, demo_city_for
 from models import (
     Budget,
     Category,
+    FallbackReason,
     Intent,
+    ItineraryDraft,
     MAX_DRAFT_STOPS,
     Place,
     Planned,
@@ -105,6 +107,8 @@ class RevisionContext(BaseModel):
     mode: PlanMode
     result_type: Literal["planned", "starter_plan"]
     starter_reason: StarterReason | None = None
+    starter_draft: ItineraryDraft | None = None
+    fallback_reason: FallbackReason | None = None
     city_id: str | None = None
     source: Source | None = None
     selected: list[PlaceReference] = Field(default_factory=list, max_length=MAX_DRAFT_STOPS)
@@ -189,6 +193,8 @@ def add_revision_token(
         mode=run.mode,
         result_type=result.status,
         starter_reason=result.reason if isinstance(result, StarterPlan) else None,
+        starter_draft=run.starter_draft,
+        fallback_reason=result.fallback_reason if isinstance(result, Planned) else None,
         city_id=run.city.place_id if run.city else None,
         source=run.city.source if run.city else None,
         selected=selected,
@@ -236,22 +242,24 @@ async def refresh_city(maps: GoogleMaps, city_id: str, request: PlanRequest):
 
 
 def rebuild_starter(
-    request: PlanRequest, context: RevisionContext, intent: Intent, trace: list[TraceStep]
+    request: PlanRequest, context: RevisionContext, intent: Intent, trace: list[TraceStep],
+    reason: StarterReason | None = None,
 ) -> PlanningRun:
-    reason = context.starter_reason or "lookup_unavailable"
-    result = starter_plan(request, intent, trace, reason)
-    return PlanningRun(result, intent, context.mode)
+    reason = reason or context.starter_reason or "lookup_unavailable"
+    result = starter_plan(request, intent, trace, reason, draft=context.starter_draft)
+    return PlanningRun(result, intent, context.mode, starter_draft=context.starter_draft)
 
 
 async def revise_plan(request: PlanRequest, context: RevisionContext, providers: Providers) -> PlanningRun:
     trace: list[TraceStep] = []
     intent = context.intent or rules_intent(request)
     preferred = tuple(reference.place_id for reference in context.selected)
-    add_trace(
-        trace,
-        "restore_revision_context",
-        "Reused the existing city context, preferences and saved stop IDs for the budget or time edit.",
+    summary = (
+        "Reused your preferences and saved AI suggestions for the budget or time edit."
+        if context.starter_draft else
+        "Reused the existing city context, preferences and saved stop IDs for the budget or time edit."
     )
+    add_trace(trace, "restore_revision_context", summary)
 
     if context.result_type == "starter_plan":
         return rebuild_starter(request, context, intent, trace)
@@ -263,6 +271,8 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
             candidates = selected if retains_eligible_stop(selected, request, intent, preferred) else list(DEMO_PLACES)
             add_trace(trace, "refresh_saved_stops", "Rechecked the saved stops against the Bengaluru demo catalogue.")
             result = await build_plan(request, intent, context.mode, demo, candidates, trace, preferred=preferred)
+            if isinstance(result, Planned):
+                result.fallback_reason = context.fallback_reason or "lookup_unavailable"
             return PlanningRun(result, intent, context.mode, demo, DEMO_PLACES)
 
     maps = providers.maps
@@ -277,7 +287,7 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
     )
     if city is None:
         add_trace(trace, "refresh_city", "The saved city details are unavailable.", "warning")
-        return rebuild_starter(request, context, intent, trace)
+        return rebuild_starter(request, context, intent, trace, maps.lookup_issue)
 
     add_trace(
         trace,
@@ -327,4 +337,6 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
         replanned = await generate_plan(request, providers)
         replanned.result.trace = trace + replanned.result.trace
         return replanned
+    if isinstance(result, Planned) and not result.fallback_reason and context.fallback_reason == "model_timeout":
+        result.fallback_reason = context.fallback_reason
     return PlanningRun(result, intent, context.mode, city, tuple(unique), drafted=context.drafted)

@@ -82,7 +82,9 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls: list[Request] = []
         self.routing_fails = False
-        self.search_fails = False
+        self.search_error = None
+        self.failed_search_prefix = ""
+        self.places_time_out = False
         self.model_times_out = False
         self.costs_unknown = False
         self.details_missing = False
@@ -132,8 +134,8 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
                     return Response(200, json=self.cities[0])
                 return Response(200, json={"results": self.cities})
             case "places.googleapis.com":
-                if self.search_fails:
-                    return Response(503)
+                if self.places_time_out:
+                    raise ReadTimeout("simulated Places timeout", request=request)
                 if request.method == "GET":
                     if self.details_missing:
                         return Response(404)
@@ -142,6 +144,9 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
                             return Response(200, json=landmark)
                     return Response(200, json=place_data(food=request.url.path.endswith("sample-cafe")))
                 query = json.loads(request.content)["textQuery"]
+                if self.search_error and query.startswith(self.failed_search_prefix):
+                    status, body = self.search_error
+                    return Response(status, json=body)
                 if query.startswith("historic landmarks"):
                     return Response(200, json={"places": self.landmarks})
                 for landmark in self.landmarks:
@@ -198,8 +203,9 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         result = await self.plan()
         self.assertEqual(result["status"], "planned")
         self.assertEqual(result["mode"], "fallback")
+        self.assertEqual(result["fallback_reason"], "model_timeout")
         draft = next(step for step in result["trace"] if step["step"] == "draft_itinerary")
-        self.assertIn("The AI draft was unavailable", draft["summary"])
+        self.assertIn("The AI draft timed out", draft["summary"])
 
     async def test_failed_walking_route_still_produces_a_valid_single_stop(self):
         self.routing_fails = True
@@ -337,11 +343,95 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(lunch["start_time"], "12:00")
 
     async def test_places_outage_gets_a_starter_outline(self):
-        self.search_fails = True
+        self.search_error = (503, {})
         result = await self.plan()
         self.assertEqual(result["status"], "starter_plan")
         self.assertEqual(result["reason"], "lookup_unavailable")
         self.assertIn("Pune", result["outline"]["location"])
+        self.assertEqual(result["outline"]["source"], "ai")
+
+    async def test_daily_places_quota_stops_backup_and_fallback_searches(self):
+        self.search_error = (429, {"error": {"details": [
+            {"metadata": {"quota_limit": "SearchTextRequestPerDayPerProject"}},
+        ]}})
+        self.draft_override = [
+            drafted_stop("Example Garden", "park", 60, "Backup Garden"),
+            drafted_stop("Example Café", "food", 45, "Backup Café"),
+        ]
+        result = await self.plan()
+        self.assertEqual(result["status"], "starter_plan")
+        self.assertEqual(result["reason"], "places_quota_exhausted")
+        self.assertEqual(result["outline"]["source"], "ai")
+        searches = [call for call in self.calls if call.url.path.endswith(":searchText")]
+        self.assertEqual(len(searches), 1)
+        self.assertTrue(json.loads(searches[0].content)["textQuery"].startswith("Example Garden in "))
+        self.assertTrue(any(step["step"] == "places_search_limit" for step in result["trace"]))
+
+    async def test_daily_places_quota_keeps_a_verified_partial_plan(self):
+        self.search_error = (429, {"error": {"details": [
+            {"metadata": {"quota_limit": "SearchTextRequestPerDayPerProject"}},
+        ]}})
+        self.failed_search_prefix = "Example Café in "
+        result = await self.plan()
+        self.assertEqual(result["status"], "planned")
+        self.assertEqual(result["fallback_reason"], "places_quota_exhausted")
+        self.assertEqual([stop["name"] for stop in result["plan"]["stops"]], ["Example Garden"])
+
+    async def test_non_daily_places_rate_limit_is_not_labelled_as_daily_quota(self):
+        self.search_error = (429, {"error": {"details": [
+            {"metadata": {"quota_limit": "SearchTextRequestPerMinutePerProject"}},
+        ]}})
+        result = await self.plan()
+        self.assertEqual(result["status"], "starter_plan")
+        self.assertEqual(result["reason"], "lookup_unavailable")
+
+    async def test_places_timeout_has_its_own_fallback_reason(self):
+        self.places_time_out = True
+        result = await self.plan()
+        self.assertEqual(result["status"], "starter_plan")
+        self.assertEqual(result["reason"], "lookup_timeout")
+        self.assertEqual(result["outline"]["source"], "ai")
+
+    async def test_ai_only_starter_can_be_revised_without_calling_providers_again(self):
+        self.providers = Providers(ai=self.providers.ai)
+        self.draft_override = [
+            drafted_stop("Example Palace", "sightseeing", 60),
+            drafted_stop("Example Café", "food", 45),
+            drafted_stop("Example Fort", "sightseeing", 60),
+        ]
+        result = await self.plan(SIGHTSEEING_REQUEST)
+        self.assertEqual(result["status"], "starter_plan")
+        self.assertEqual(result["reason"], "lookup_unavailable")
+        outline = result["outline"]
+        self.assertEqual(outline["source"], "ai")
+        self.assertEqual([step["activity"] for step in outline["steps"]], ["Example Palace", "Example Café", "Example Fort"])
+        self.assertEqual(outline["steps"][1]["start_time"], "12:00")
+        self.assertIn("Confirm the menu has vegetarian options.", outline["steps"][1]["checks"])
+        self.assertTrue(all("Pune" in step["search_url"] for step in outline["steps"]))
+        self.assertEqual([call.url.host for call in self.calls], ["api.openai.com"])
+
+        self.calls.clear()
+        response = await self.client.post("/api/plan/revise", json={
+            "revision_token": result["revision_token"],
+            "changes": {"budget": 500, "available_time": "3 hours"},
+        })
+        self.assertEqual(response.status_code, 200)
+        revised = response.json()
+        self.assertEqual(revised["outline"]["source"], "ai")
+        steps = revised["outline"]["steps"]
+        self.assertEqual([step["activity"] for step in steps], ["Example Palace", "Example Café"])
+        self.assertLessEqual(sum(step["spend_cap"] for step in steps), 500)
+        self.assertLessEqual(steps[-1]["end_time"], "13:00")
+        self.assertEqual(self.calls, [])
+
+    async def test_ai_only_starter_respects_zero_budget_and_midnight_boundary(self):
+        self.providers = Providers(ai=self.providers.ai)
+        result = await self.plan({**PUNE_REQUEST, "budget": 0, "start_time": "23:30", "available_time": 30})
+        self.assertEqual(result["status"], "starter_plan")
+        self.assertEqual(result["outline"]["source"], "ai")
+        steps = result["outline"]["steps"]
+        self.assertEqual([step["activity"] for step in steps], ["Example Garden"])
+        self.assertEqual((steps[0]["start_time"], steps[0]["end_time"], steps[0]["spend_cap"]), ("23:30", "24:00", 0))
 
     async def test_ambiguous_city_offers_choices_before_searching(self):
         self.cities.append(city_data(place_id="other-city", region="Example region"))

@@ -10,7 +10,8 @@ Category = Literal[ActivityCategory, "food"]
 Pace = Literal["gentle", "steady", "active"]
 Source = Literal["demo", "google"]
 PlanMode = Literal["ai", "fallback"]
-StarterReason = Literal["sparse_data", "lookup_unavailable"]
+StarterReason = Literal["sparse_data", "lookup_unavailable", "lookup_timeout", "places_quota_exhausted"]
+FallbackReason = StarterReason | Literal["model_timeout"]
 ShortText = Annotated[str, Field(min_length=1, max_length=100)]
 Budget = Annotated[int, Field(strict=True, ge=0, le=9_007_199_254_740_991)]
 MAX_DRAFT_STOPS = 5
@@ -225,6 +226,7 @@ class StarterOutline(BaseModel):
     location: str
     currency: str
     steps: list[StarterStep]
+    source: Literal["ai"] | None = None
 
 
 class Result(BaseModel):
@@ -235,6 +237,7 @@ class Planned(Result):
     status: Literal["planned"] = "planned"
     plan: Itinerary
     mode: PlanMode
+    fallback_reason: FallbackReason | None = None
     revision_token: str | None = None
 
 

@@ -1,5 +1,13 @@
 import { costRange, durationLabel, money } from "./plan-api";
-import type { Attribution, CityChoice, Itinerary, PlanResponse, StarterOutline, TraceStep } from "./plan-api";
+import type { Attribution, CityChoice, FallbackReason, Itinerary, PlanResponse, StarterOutline, StarterReason, TraceStep } from "./plan-api";
+
+const fallbackMessages: Record<FallbackReason, string> = {
+  places_quota_exhausted: "Google Places reached its daily search limit. Generate a fresh plan after the midnight Pacific reset to verify more places.",
+  lookup_timeout: "Google Maps took too long to respond. Generate a fresh plan to retry the live checks.",
+  lookup_unavailable: "Live place lookup is unavailable for this request.",
+  sparse_data: "The listings lacked details needed for a confirmed itinerary.",
+  model_timeout: "The AI draft timed out. The planner built this itinerary from the available place listings.",
+};
 
 function Trace({ steps }: { steps: TraceStep[] }) {
   if (steps.length === 0) return null;
@@ -39,7 +47,11 @@ function minutesBetween(start: string, end: string) {
   return (endHour - startHour) * 60 + endMinute - startMinute;
 }
 
-function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: boolean }) {
+function ItineraryCard({ plan, preferQuiet, fallbackReason }: {
+  plan: Itinerary;
+  preferQuiet: boolean;
+  fallbackReason?: FallbackReason;
+}) {
   const entryBudget = plan.stops.reduce((total, stop) => total + (stop.entry_fee_cap ?? 0), 0);
   const mealBudget = plan.stops.reduce((total, stop) => total + (stop.meal_budget_cap ?? 0), 0);
   const reservedBudget = entryBudget + mealBudget;
@@ -56,6 +68,7 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
         </div>
         <span className="source-tag">{plan.source === "demo" ? "Bengaluru demo data" : "Google Maps"}</span>
       </div>
+      {fallbackReason && <p className="result-note" role="status">{fallbackMessages[fallbackReason]}</p>}
       <dl className="summary-grid">
         <div>
           <dt>{reservedBudget ? "Listed costs" : "Estimated spend"}</dt>
@@ -119,14 +132,17 @@ function ItineraryCard({ plan, preferQuiet }: { plan: Itinerary; preferQuiet: bo
   );
 }
 
-function StarterCard({ outline, reason }: { outline: StarterOutline; reason: "sparse_data" | "lookup_unavailable" }) {
+function StarterCard({ outline, reason }: { outline: StarterOutline; reason: StarterReason }) {
+  const aiDraft = outline.source === "ai";
   return (
     <>
-      <p className="result-kicker">Starter plan</p>
+      <p className="result-kicker">{aiDraft ? "AI starter plan" : "Starter plan"}</p>
       <h2 id="result-heading">{outline.location}</h2>
+      <p className="result-note" role="status">{fallbackMessages[reason]}</p>
       <p className="result-note">
-        {reason === "lookup_unavailable" ? "Live place lookup is unavailable for this request." : "The listings lacked details needed for a confirmed itinerary."}
-        {" "}Use these time blocks and spend caps as a starting point.
+        {aiDraft
+          ? "AI-suggested stops and times. Verify the places, opening hours, prices and travel before you go."
+          : "Use these time blocks and spend caps as a starting point."}
       </p>
       <ol className="timeline">
         {outline.steps.map((step, index) => (
@@ -140,7 +156,9 @@ function StarterCard({ outline, reason }: { outline: StarterOutline; reason: "sp
             <p>{step.why_it_fits}</p>
             <ul className="checks">{step.checks.map((check) => <li key={check}>{check}</li>)}</ul>
             <div className="stop-links">
-              <a href={step.search_url} target="_blank" rel="noreferrer">Search nearby ↗</a>
+              <a href={step.search_url} target="_blank" rel="noreferrer" aria-label={aiDraft ? `Find ${step.activity} on Google Maps` : undefined}>
+                {aiDraft ? "Find on Google Maps ↗" : "Search nearby ↗"}
+              </a>
               {step.suggested_place && (
                 <a href={step.suggested_place.maps_url} target="_blank" rel="noreferrer">{step.suggested_place.name} on Google Maps ↗</a>
               )}
@@ -177,7 +195,7 @@ export default function PlanResult({
   let content;
   switch (result.status) {
     case "planned":
-      content = <ItineraryCard plan={result.plan} preferQuiet={preferQuiet} />;
+      content = <ItineraryCard plan={result.plan} preferQuiet={preferQuiet} fallbackReason={result.fallback_reason} />;
       break;
     case "starter_plan":
       content = <StarterCard outline={result.outline} reason={result.reason} />;

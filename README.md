@@ -17,6 +17,13 @@ uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
 
 Use `--env-file .env` each time you start the backend to load the credentials from the file. Restart FastAPI after editing it.
 
+To try the AI starter plan with Google Maps disabled, start FastAPI with the OpenAI key configured and override the Maps key for that process.
+
+```sh
+cd backend
+GOOGLE_MAPS_API_KEY= uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
 ### Next.js
 
 ```sh
@@ -158,8 +165,8 @@ Every response includes `status` and a `trace` array. The trace can be empty whe
 
 | HTTP | `status` | Additional fields |
 | --- | --- | --- |
-| `200` | `planned` | `plan` is a verified itinerary. `mode` identifies a GPT draft or the rules fallback. Includes a fresh `revision_token`. |
-| `200` | `starter_plan` | `outline` is a complete starter outline. `reason` is `sparse_data` or `lookup_unavailable`. Includes a fresh `revision_token`. |
+| `200` | `planned` | `plan` contains the itinerary and its source. `mode` identifies a GPT draft or the rules fallback. An optional `fallback_reason` explains degraded results, including `model_timeout`. Includes a fresh `revision_token`. |
+| `200` | `starter_plan` | `outline` is a complete starter outline. `reason` is `sparse_data`, `lookup_unavailable`, `lookup_timeout`, or `places_quota_exhausted`. `outline.source: "ai"` identifies unverified GPT suggestions. Includes a fresh `revision_token`. |
 | `200` | `needs_input` | `field` identifies the input to clarify. `question` is a single actionable prompt. Optional `choices` contain a display `label`, `city`, `region` when known, and `country_code`. |
 | `200` | `no_plan` | `field` identifies the input limiting the itinerary. `message` explains the blocker and `next_step` suggests one change. |
 | `400` | `invalid_input` | `message` and `field_errors`, keyed by input name. Use `_request` for malformed JSON, `revision_token` for an invalid token, and `changes` for an empty edit. Use paths such as `changes.budget` for errors in individual edits. |
@@ -170,7 +177,7 @@ Every response includes `status` and a `trace` array. The trace can be empty whe
 
 FastAPI signs the context with a server-only key and gives each token a 15-minute lifetime. The page holds the token with the displayed result and sends it in the revision request body. FastAPI checks the signature, schema version, and expiry before contacting providers. A successful revision replaces the displayed result and token together. When a revision produces an error or a prompt, the page keeps the last accepted result and the user's edits. If the token is invalid or expired, the next submission generates a fresh plan from the current inputs.
 
-The token carries the merged inputs, any available preference interpretation, the previous result type, and available Place IDs for the city, ordered stops, and shortlisted alternatives. It also carries the starter reason when the last result was a starter outline. Google permits retaining Place IDs. Fetch names, addresses, hours, prices, dietary evidence, and walking estimates when needed for the new result. [Places caching policy](https://developers.google.com/maps/documentation/places/web-service/policies) · [Place Details API](https://developers.google.com/maps/documentation/places/web-service/place-details) · [Routes caching terms](https://cloud.google.com/maps-platform/terms/maps-service-terms)
+The token carries the merged inputs, any available preference interpretation, the previous result type, and available Place IDs for the city, ordered stops, and shortlisted alternatives. It also carries the reason for fallback and the AI draft used for a starter outline so that budget and time edits can reuse it. Google permits retaining Place IDs. Fetch names, addresses, hours, prices, dietary evidence, and walking estimates when needed for the new result. [Places caching policy](https://developers.google.com/maps/documentation/places/web-service/policies) · [Place Details API](https://developers.google.com/maps/documentation/places/web-service/place-details) · [Routes caching terms](https://cloud.google.com/maps-platform/terms/maps-service-terms)
 
 ## High-level design
 
@@ -215,11 +222,12 @@ When reusing a named itinerary, refresh the listing details by Place ID and vali
 | --- | --- |
 | Model times out, and the place data supports a valid itinerary | Return a named itinerary with `mode: "fallback"` and record the model outcome in the trace. |
 | A lookup or walking leg fails, and a shorter itinerary still fits | Return the valid shorter itinerary and record the failed step. |
+| Google Places confirms its daily Text Search limit | Skip additional Text Search requests for that planning run. Show the quota reason and return the usable verified portion or an AI starter plan when a draft is available. |
 | Listings are sparse, required details are missing, or a provider is unavailable | Return a starter plan with the reason and the checks needed before visiting. Use the starter plan when a sightseeing request would otherwise return only a meal. |
 | The city is ambiguous or a mandatory constraint needs clarification | Ask one question and keep the form filled in. |
 | Available options are known to conflict with the requested budget, time, or constraints | Return `no_plan` with the blocker and one suggested change. |
 
-A starter plan gives the user time blocks that fit their Saturday window, search links for relevant activities in their city, and suggested spend caps that sum to at most their budget. Show known listings as suggestions with the applicable checks, such as confirming Saturday hours, entry fees, or vegetarian options. When city lookup is unavailable, build the search links from the location the user entered. The UI labels suggested caps as spending limits and shows prices or hours to check alongside the affected step. [Google Maps search links](https://developers.google.com/maps/documentation/urls/get-started)
+A starter plan gives the user time blocks that fit their Saturday window, search links for relevant activities in their city, and suggested spend caps that sum to at most their budget. When Maps is unavailable and GPT provided a draft, use its named stops as suggestions and explicitly ask users to check hours, prices, travel time and any vegetarian requirement. A budget or time revision recalculates the blocks from the saved draft. When city lookup is unavailable, build the search links from the location the user entered. [Google Maps search links](https://developers.google.com/maps/documentation/urls/get-started)
 
 ## Acceptance checks
 
