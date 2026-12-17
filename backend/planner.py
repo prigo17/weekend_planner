@@ -86,8 +86,16 @@ class PlanningRun:
     starter_draft: ItineraryDraft | None = None
 
 
-def add_trace(trace: list[TraceStep], step: str, summary: str, status="ok") -> None:
-    trace.append(TraceStep(step=step, status=status, summary=summary))
+class PlannerTrace:
+    def __init__(self, on_step: Callable[[TraceStep], None] | None = None):
+        self.steps: list[TraceStep] = []
+        self.on_step = on_step
+
+    def add(self, step: str, summary: str, status="ok") -> None:
+        entry = TraceStep(step=step, status=status, summary=summary)
+        self.steps.append(entry)
+        if self.on_step:
+            self.on_step(entry)
 
 
 def interest_categories(request: PlanRequest) -> list[Category]:
@@ -127,14 +135,14 @@ def normalized_constraints(request: PlanRequest) -> set[str]:
     return {" ".join(value.casefold().split()) for value in request.constraints}
 
 
-def validate_constraints(request: PlanRequest, trace: list[TraceStep]) -> NeedsInput | None:
+def validate_constraints(request: PlanRequest, trace: PlannerTrace) -> NeedsInput | None:
     unsupported = sorted(normalized_constraints(request) - VEGETARIAN - QUIET)
     if unsupported:
-        add_trace(trace, "validate_constraints", "One constraint needs clarification.", "warning")
+        trace.add("validate_constraints", "One constraint needs clarification.", "warning")
         return NeedsInput(
             field="constraints",
             question=f"How should we handle “{unsupported[0]}”? The planner can check vegetarian options and prefer quieter stops. Edit the constraint to continue.",
-            trace=trace,
+            trace=trace.steps,
         )
     return None
 
@@ -500,7 +508,7 @@ def draft_starter_steps(
 def starter_plan(
     request: PlanRequest,
     intent: Intent,
-    trace: list[TraceStep],
+    trace: PlannerTrace,
     reason: StarterReason = "lookup_unavailable",
     city: City | None = None,
     suggestions: tuple[Place, ...] = (),
@@ -514,13 +522,13 @@ def starter_plan(
     window = {"window_start": clock(request.start), "window_end": clock(request.end)}
     draft_steps, draft_trade_off = draft_starter_steps(request, draft, location) if draft else ([], None)
     if draft_steps:
-        add_trace(trace, "build_starter_plan", "Used the draft to suggest stops, visit times and spending caps.", "warning")
+        trace.add("build_starter_plan", "Used the draft to suggest stops, visit times and spending caps.", "warning")
         return StarterPlan(
             outline=StarterOutline(
                 location=location, currency=currency, steps=draft_steps, source="ai", trade_off=draft_trade_off, **window,
             ),
             reason=reason,
-            trace=trace,
+            trace=trace.steps,
         )
     category = intent.activities[0]
     include_food = request.budget > 0 and request.available_time >= 90
@@ -575,13 +583,13 @@ def starter_plan(
     reasons = {item: "this starter outline covers one primary activity and a meal block when it fits" for item in missing}
     if request.budget == 0:
         reasons["food"] = "the zero-spend starter plan has no meal allowance"
-    add_trace(trace, "build_starter_plan", "Prepared time blocks and suggested spending caps.", "warning")
+    trace.add("build_starter_plan", "Prepared time blocks and suggested spending caps.", "warning")
     return StarterPlan(
         outline=StarterOutline(
             location=location, currency=currency, steps=steps, trade_off=trade_off_note(request, missing, reasons), **window,
         ),
         reason=reason,
-        trace=trace,
+        trace=trace.steps,
     )
 
 
@@ -592,9 +600,9 @@ def suggested_place(place: Place | None) -> SuggestedPlace | None:
 
 
 def show_no_plan(
-    request: PlanRequest, documented: list[Place], eligible: list[Place], trace: list[TraceStep]
+    request: PlanRequest, documented: list[Place], eligible: list[Place], trace: PlannerTrace
 ) -> NoPlan:
-    add_trace(trace, "build_itinerary", "Checked costs, Saturday hours and travel. No complete stop fits.", "warning")
+    trace.add("build_itinerary", "Checked costs, Saturday hours and travel. No complete stop fits.", "warning")
     if documented and not eligible:
         field = "constraints"
         message = "The available stops conflict with your constraints."
@@ -607,7 +615,7 @@ def show_no_plan(
         field = "available_time"
         message = "The available stops do not fit your Saturday window."
         next_step = "Try an earlier start or a longer window."
-    return NoPlan(field=field, message=message, next_step=next_step, trace=trace)
+    return NoPlan(field=field, message=message, next_step=next_step, trace=trace.steps)
 
 
 async def draft_itinerary(request: PlanRequest, providers: Providers) -> tuple[ItineraryDraft | None, bool]:
@@ -648,7 +656,7 @@ async def search_places(
 
 
 async def live_candidates(
-    maps: GoogleMaps, city: City, request: PlanRequest, intent: Intent, trace: list[TraceStep]
+    maps: GoogleMaps, city: City, request: PlanRequest, intent: Intent, trace: PlannerTrace
 ) -> tuple[list[Place], bool]:
     currency = request.currency or "INR"
     categories = list(dict.fromkeys(intent.activities))
@@ -660,7 +668,7 @@ async def live_candidates(
     activity_summary = f"Found {len(activities)} activity listings in {city.name}."
     if activities_failed:
         activity_summary += " One or more activity searches were unavailable."
-    add_trace(trace, "find_activities", activity_summary, "warning" if activities_failed else "ok")
+    trace.add("find_activities", activity_summary, "warning" if activities_failed else "ok")
     food = []
     food_failed = False
     if not maps.places_quota_exhausted and request.budget > 0 and (
@@ -673,7 +681,7 @@ async def live_candidates(
         food = await search_places(maps, city, "food", query, currency, anchor)
         food_failed = food is None
         summary = "The food search was unavailable." if food_failed else f"Found {len(food)} food listings."
-        add_trace(trace, "find_food", summary, "warning" if food_failed else "ok")
+        trace.add("find_food", summary, "warning" if food_failed else "ok")
     unique = {place.place_id: place for place in activities + (food or [])}
     return list(unique.values()), activities_failed or food_failed
 
@@ -692,7 +700,7 @@ def usable_draft_place(place: Place, stop: DraftStop, request: PlanRequest, reas
 
 
 async def verify_draft_places(
-    maps: GoogleMaps, city: City, request: PlanRequest, draft: ItineraryDraft, intent: Intent, trace: list[TraceStep]
+    maps: GoogleMaps, city: City, request: PlanRequest, draft: ItineraryDraft, intent: Intent, trace: PlannerTrace
 ) -> tuple[list[Place], bool]:
     currency = request.currency or "INR"
     alternative_reason = "This nearby alternative fits the activity and keeps the outing in the same area."
@@ -731,10 +739,10 @@ async def verify_draft_places(
         alternative = choose_visits(repaired, request, intent, shortlist_walk, drafted=True)
         if draft_coverage(alternative, request) > draft_coverage(estimate, request):
             verified = repaired
-            add_trace(trace, "repair_draft_area", "Replaced disconnected stops with verified places in the same walkable area.")
+            trace.add("repair_draft_area", "Replaced disconnected stops with verified places in the same walkable area.")
     verified_slots = len({place.draft_order for place in verified})
-    add_trace(
-        trace, "verify_drafted_places", f"Found verified listings for {verified_slots} of {len(draft.stops)} itinerary stops.",
+    trace.add(
+        "verify_drafted_places", f"Found verified listings for {verified_slots} of {len(draft.stops)} itinerary stops.",
         "ok" if verified_slots == len(draft.stops) else "warning",
     )
     return verified, lookup_failed
@@ -839,7 +847,7 @@ async def verify_live_visits(
     request: PlanRequest,
     intent: Intent,
     maps: GoogleMaps,
-    trace: list[TraceStep],
+    trace: PlannerTrace,
     preferred: tuple[str, ...] = (),
     *,
     drafted: bool = False,
@@ -868,8 +876,7 @@ async def verify_live_visits(
             await verify_pairs(missing[:MAX_ROUTE_REPAIRS])
             confirmed_visits = choose_visits(eligible, request, intent, confirmed_walk, preferred, drafted=True)
     confirmed = sum(duration is not None for duration in checked.values())
-    add_trace(
-        trace,
+    trace.add(
         "check_walking_routes",
         f"Confirmed {confirmed} of {len(checked)} walking legs.",
         "ok" if confirmed == len(checked) else "warning",
@@ -883,7 +890,7 @@ async def build_plan(
     mode: PlanMode,
     city: City,
     places: list[Place],
-    trace: list[TraceStep],
+    trace: PlannerTrace,
     maps: GoogleMaps | None = None,
     lookup_failed: bool = False,
     preferred: tuple[str, ...] = (),
@@ -900,7 +907,7 @@ async def build_plan(
         walking_changes = categories_before_check - {visit.place.category for visit in visits}
     lookup_issue = maps.lookup_issue if maps else None
     if lookup_issue == "places_quota_exhausted":
-        add_trace(trace, "places_search_limit", "Google Places reached its daily limit. Stopped additional Text Search requests.", "warning")
+        trace.add("places_search_limit", "Google Places reached its daily limit. Stopped additional Text Search requests.", "warning")
     reason = lookup_issue or ("lookup_unavailable" if lookup_failed else "sparse_data")
     draft = starter_draft if reason != "sparse_data" else None
     if visits and request.available_time >= 90 and "sightseeing" in intent.activities and all(
@@ -909,15 +916,15 @@ async def build_plan(
         return starter_plan(request, intent, trace, reason, city, tuple(places), draft=draft)
     if visits:
         if any(visit.place.price is None and visit.place.category != "food" for visit in visits):
-            add_trace(trace, "check_entry_fees", "Reserved part of the budget for entry fees to confirm.", "warning")
+            trace.add("check_entry_fees", "Reserved part of the budget for entry fees to confirm.", "warning")
         if any(visit.place.price is None and visit.place.category == "food" for visit in visits):
-            add_trace(trace, "check_meal_budget", "Set a spending cap for a meal with unlisted prices.", "warning")
+            trace.add("check_meal_budget", "Set a spending cap for a meal with unlisted prices.", "warning")
         count = len(visits)
-        add_trace(trace, "build_itinerary", f"Checked hours, budget and walking time for {count} {'stop' if count == 1 else 'stops'}.")
+        trace.add("build_itinerary", f"Checked hours, budget and walking time for {count} {'stop' if count == 1 else 'stops'}.")
         trade_off = itinerary_trade_off(visits, places, eligible, request, walking_changes, drafted=drafted)
         return Planned(
             plan=render_itinerary(visits, city, request, intent, trade_off),
-            mode=mode, trace=trace, fallback_reason=lookup_issue,
+            mode=mode, trace=trace.steps, fallback_reason=lookup_issue,
         )
     if lookup_issue or lookup_failed or not places or len(documented) < len(places):
         return starter_plan(request, intent, trace, reason, city, tuple(places), draft=draft)
@@ -925,23 +932,22 @@ async def build_plan(
 
 
 async def demo_plan(
-    request: PlanRequest, intent: Intent, mode: PlanMode, city: City, trace: list[TraceStep],
+    request: PlanRequest, intent: Intent, mode: PlanMode, city: City, trace: PlannerTrace,
     reason: StarterReason = "lookup_unavailable",
 ) -> PlanningRun:
-    add_trace(trace, "resolve_demo_city", f"Resolved {city.label} using the demo catalogue.")
+    trace.add("resolve_demo_city", f"Resolved {city.label} using the demo catalogue.")
     activities = [place for place in DEMO_PLACES if place.category != "food"]
     food = [place for place in DEMO_PLACES if place.category == "food"]
-    add_trace(trace, "find_activities", f"Found {len(activities)} activity in the Bengaluru demo catalogue.")
-    add_trace(trace, "find_food", f"Found {len(food)} food stop in the Bengaluru demo catalogue.")
+    trace.add("find_activities", f"Found {len(activities)} activity in the Bengaluru demo catalogue.")
+    trace.add("find_food", f"Found {len(food)} food stop in the Bengaluru demo catalogue.")
     result = await build_plan(request, intent, mode, city, activities + food, trace)
     if isinstance(result, Planned):
         result.fallback_reason = reason
     return PlanningRun(result, intent, mode, city, DEMO_PLACES)
 
 
-async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningRun:
-    trace: list[TraceStep] = []
-    add_trace(trace, "parse_user_preferences", f"Read a {request.available_time}-minute Saturday window.")
+async def generate_plan(request: PlanRequest, providers: Providers, trace: PlannerTrace) -> PlanningRun:
+    trace.add("parse_user_preferences", f"Read a {request.available_time}-minute Saturday window.")
     if clarification := validate_constraints(request, trace):
         return PlanningRun(clarification)
 
@@ -952,16 +958,16 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
     intent = rules_intent(request)
     if draft:
         count = len(draft.stops)
-        add_trace(trace, "draft_itinerary", f"Drafted a route with {count} {'stop' if count == 1 else 'stops'} and suggested visit lengths.")
+        trace.add("draft_itinerary", f"Drafted a route with {count} {'stop' if count == 1 else 'stops'} and suggested visit lengths.")
     else:
         cause = "The draft timed out." if model_timed_out else "A draft was unavailable."
-        add_trace(trace, "draft_itinerary", f"{cause} Used the built-in planning rules.", "warning")
+        trace.add("draft_itinerary", f"{cause} Used the built-in planning rules.", "warning")
     demo = demo_city_for(request)
     if cities is None:
         lookup_issue = providers.maps.lookup_issue if providers.maps else None
         reason = lookup_issue or "lookup_unavailable"
         message = "Live city lookup timed out." if reason == "lookup_timeout" else "Live city lookup is unavailable for this request."
-        add_trace(trace, "resolve_city", message, "warning")
+        trace.add("resolve_city", message, "warning")
         if draft:
             result = starter_plan(request, intent, trace, reason, draft=draft)
             return PlanningRun(result, intent, starter_draft=draft)
@@ -970,7 +976,7 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
         return PlanningRun(starter_plan(request, intent, trace, reason), intent)
 
     if len(cities) != 1:
-        add_trace(trace, "resolve_city", "City lookup needs a more specific location.", "warning")
+        trace.add("resolve_city", "City lookup needs a more specific location.", "warning")
         if not cities and demo:
             return await demo_plan(request, intent, "fallback", demo, trace)
         clarification = NeedsInput(
@@ -980,13 +986,13 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
                 CityChoice(label=city.label, city=city.name, region=city.region, country_code=city.country_code)
                 for city in cities[:5]
             ] or None,
-            trace=trace,
+            trace=trace.steps,
         )
         return PlanningRun(clarification)
 
     city = cities[0]
     assert providers.maps is not None
-    add_trace(trace, "resolve_city", f"Resolved {city.label} with live city lookup.")
+    trace.add("resolve_city", f"Resolved {city.label} with live city lookup.")
     if draft:
         drafted_intent = draft_intent(draft, request)
         places, lookup_failed = await verify_draft_places(providers.maps, city, request, draft, drafted_intent, trace)
@@ -998,7 +1004,7 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
             return PlanningRun(result, drafted_intent, "ai", city, tuple(places), drafted=True)
         if providers.maps.places_quota_exhausted and isinstance(result, StarterPlan):
             return PlanningRun(result, drafted_intent, city=city, starter_draft=draft)
-        add_trace(trace, "use_fallback_planner", "The drafted route could not be verified. Checked other local listings.", "warning")
+        trace.add("use_fallback_planner", "The drafted route could not be verified. Checked other local listings.", "warning")
     places, lookup_failed = await live_candidates(providers.maps, city, request, intent, trace)
     result = await build_plan(
         request, intent, "fallback", city, places, trace, providers.maps, lookup_failed, starter_draft=draft,

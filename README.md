@@ -53,6 +53,7 @@ FastAPI derives a revision signing key from the configured server-side provider 
 
 - Enter the assignment's Bangalore request and select **Generate plan**. Check that the result shows named stops, a vegetarian food option, fit explanations and a trace. The itinerary should stay between 10:00 and 14:00 and within the ₹2,000 per-person budget. [Assignment inputs](INSTRUCTIONS.MD#required-input)
 - For a live generation, look for **Draft Itinerary** in the planner trace. It describes the drafted route and suggested visit lengths. With Google Maps disabled, check for **Starter plan** and the details to verify before visiting. A verified GPT itinerary has `mode: "ai"` in the API response. Budget and time revisions usually reuse saved stops and show **Restore Revision Context**.
+- After selecting **Generate plan**, watch **Planner trace**. **Parse User Preferences** should appear while the request is still in progress. More steps appear as checks finish, and the completed trace remains with the itinerary or starter plan.
 - With live providers, try **Udaipur** for four hours and **Jaipur** for six hours from 10:00. Use interests such as food, walks and monuments, select vegetarian, and ask for scenic stops followed by lunch. Check the named visits, confirmed walks, listed prices or spending caps, and flexible time within the window.
 - On each city's result, lower the budget from ₹2,000 to ₹1,500 and select **Revise plan**. Then shorten the window and revise again. Check the spending and time limits, and look for the saved context and refreshed stops in the trace.
 - Try **Udupi** with the keys unset to exercise the starter time blocks, spending caps, and local search links.
@@ -80,7 +81,7 @@ India is the primary market and acceptance target. The app defaults to India and
 5. **Apply constraints according to the available evidence.** For `vegetarian`, include food stops with listing evidence of vegetarian options. Treat `avoid crowded places` as a preference for quieter activity types or times and show crowd levels as unverified. Ask a focused question when a mandatory constraint is unclear or falls outside what the planner can evaluate. Use a starter plan if a supported constraint depends on missing listing data and a valid shorter itinerary is unavailable.
 6. **Handle incomplete results.** Return a shorter valid itinerary when it fits, a starter plan when place data is unavailable or incomplete, or an actionable explanation when the available options conflict with the request.
 7. **Revise a plan.** Let the user edit the budget, start time, or available time after generating a plan. Reuse the resolved city, interpreted preferences, and previous stop IDs where available. Keep the stops that still fit and return a complete revised result.
-8. **Show the agent trace.** Initial generation runs at least three distinct functions on the named itinerary path. Show the functions that ran and their outcomes. On revision, report the context reused and the checks or lookups that ran again.
+8. **Show the agent trace.** Initial generation runs at least three distinct functions on the named itinerary path. Show completed steps and their outcomes as they happen. On revision, report the context reused and the checks or lookups that ran again.
 
 ## Non-functional requirements
 
@@ -173,6 +174,10 @@ Every response includes `status` and a `trace` array. The trace can be empty whe
 | `400` | `invalid_input` | `message` and `field_errors`, keyed by input name. Use `_request` for malformed JSON, `revision_token` for an invalid token, and `changes` for an empty edit. Use paths such as `changes.budget` for errors in individual edits. |
 | `410` | `revision_expired` | Revision only. A `message` indicates the token expired. The form can send its current inputs to `POST /api/plan` to generate a fresh result. |
 | `500` | `server_error` | A user-facing `message` for an unexpected failure. |
+
+### Live trace
+
+Send `Accept: application/x-ndjson` to either POST endpoint to receive newline-delimited JSON as work finishes. Each completed step arrives as `{"type":"trace","step":{...}}`. The stream ends with exactly one `{"type":"result","result":{...}}` containing the full response and trace. Validation and expired-revision errors caught before streaming still use JSON and their usual HTTP status. An unexpected failure after streaming starts ends with a `server_error` result event. The browser treats a stream that closes without a result as a failed request and leaves the previous itinerary visible if it was revising one. Callers that omit this header receive the ordinary JSON response.
 
 ### Revision token
 

@@ -27,14 +27,13 @@ from models import (
     Source,
     StarterPlan,
     StarterReason,
-    TraceStep,
     VisitMinutes,
 )
 from planner import (
     SEARCH_TERMS,
     VEGETARIAN,
+    PlannerTrace,
     PlanningRun,
-    add_trace,
     build_plan,
     candidates_for,
     choose_visits,
@@ -242,7 +241,7 @@ async def refresh_city(maps: GoogleMaps, city_id: str, request: PlanRequest):
 
 
 def rebuild_starter(
-    request: PlanRequest, context: RevisionContext, intent: Intent, trace: list[TraceStep],
+    request: PlanRequest, context: RevisionContext, intent: Intent, trace: PlannerTrace,
     reason: StarterReason | None = None,
 ) -> PlanningRun:
     reason = reason or context.starter_reason or "lookup_unavailable"
@@ -250,8 +249,9 @@ def rebuild_starter(
     return PlanningRun(result, intent, context.mode, starter_draft=context.starter_draft)
 
 
-async def revise_plan(request: PlanRequest, context: RevisionContext, providers: Providers) -> PlanningRun:
-    trace: list[TraceStep] = []
+async def revise_plan(
+    request: PlanRequest, context: RevisionContext, providers: Providers, trace: PlannerTrace,
+) -> PlanningRun:
     intent = context.intent or rules_intent(request)
     preferred = tuple(reference.place_id for reference in context.selected)
     summary = (
@@ -259,7 +259,7 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
         if context.starter_draft else
         "Reused the existing city context, preferences and saved stop IDs for the budget or time edit."
     )
-    add_trace(trace, "restore_revision_context", summary)
+    trace.add("restore_revision_context", summary)
 
     if context.result_type == "starter_plan":
         return rebuild_starter(request, context, intent, trace)
@@ -269,7 +269,7 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
         if demo:
             selected = [place for place in DEMO_PLACES if place.place_id in preferred]
             candidates = selected if retains_eligible_stop(selected, request, intent, preferred) else list(DEMO_PLACES)
-            add_trace(trace, "refresh_saved_stops", "Rechecked the saved stops against the Bengaluru demo catalogue.")
+            trace.add("refresh_saved_stops", "Rechecked the saved stops against the Bengaluru demo catalogue.")
             result = await build_plan(request, intent, context.mode, demo, candidates, trace, preferred=preferred)
             if isinstance(result, Planned):
                 result.fallback_reason = context.fallback_reason or "lookup_unavailable"
@@ -277,7 +277,7 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
 
     maps = providers.maps
     if not maps or not context.city_id:
-        add_trace(trace, "refresh_saved_stops", "Live place lookup is unavailable for this revision.", "warning")
+        trace.add("refresh_saved_stops", "Live place lookup is unavailable for this revision.", "warning")
         return rebuild_starter(request, context, intent, trace)
 
     currency = request.currency or "INR"
@@ -286,11 +286,10 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
         refresh_places(maps, context.selected, currency),
     )
     if city is None:
-        add_trace(trace, "refresh_city", "The saved city details are unavailable.", "warning")
+        trace.add("refresh_city", "The saved city details are unavailable.", "warning")
         return rebuild_starter(request, context, intent, trace, maps.lookup_issue)
 
-    add_trace(
-        trace,
+    trace.add(
         "refresh_saved_stops",
         f"Refreshed {len(candidates)} of {len(context.selected)} previous stops by Place ID.",
         "warning" if refresh_failed else "ok",
@@ -307,7 +306,7 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
             refreshed, failed = await refresh_places(maps, alternatives, currency)
             candidates.extend(refreshed)
             refresh_failed = refresh_failed or failed
-            add_trace(trace, "check_saved_alternatives", f"Checked {len(refreshed)} saved alternatives.")
+            trace.add("check_saved_alternatives", f"Checked {len(refreshed)} saved alternatives.")
 
     replacement_lookup_failed = False
     if not retains_eligible_stop(candidates, request, intent, preferred, drafted=context.drafted):
@@ -320,8 +319,7 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
         candidates.extend(replacements or [])
         replacement_lookup_failed = replacements is None
         refresh_failed = refresh_failed or replacement_lookup_failed
-        add_trace(
-            trace,
+        trace.add(
             "find_replacement",
             f"Found {len(replacements or [])} replacements in one targeted search.",
             "warning" if replacements is None else "ok",
@@ -333,10 +331,8 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
         maps=maps, lookup_failed=refresh_failed, preferred=preferred, drafted=context.drafted,
     )
     if result.status != "planned" and context.drafted and providers.ai and not replacement_lookup_failed:
-        add_trace(trace, "redraft_after_revision", "The saved stops and targeted replacement could not fit the edit. Requested a new draft.")
-        replanned = await generate_plan(request, providers)
-        replanned.result.trace = trace + replanned.result.trace
-        return replanned
+        trace.add("redraft_after_revision", "The saved stops and targeted replacement could not fit the edit. Requested a new draft.")
+        return await generate_plan(request, providers, trace)
     if isinstance(result, Planned) and not result.fallback_reason and context.fallback_reason == "model_timeout":
         result.fallback_reason = context.fallback_reason
     return PlanningRun(result, intent, context.mode, city, tuple(unique), drafted=context.drafted)

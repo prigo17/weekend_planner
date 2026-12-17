@@ -9,12 +9,12 @@ const fallbackMessages: Record<FallbackReason, string> = {
   model_timeout: "The draft timed out. The planner built this itinerary from the available place listings.",
 };
 
-function Trace({ steps }: { steps: TraceStep[] }) {
-  if (steps.length === 0) return null;
+function Trace({ steps, live }: { steps: TraceStep[]; live: boolean }) {
+  if (!live && steps.length === 0) return null;
   return (
-    <details className="trace" open>
-      <summary>Planner trace <span>{steps.length} steps</span></summary>
-      <ol>
+    <details className={live ? "trace trace-live" : "trace"} open>
+      <summary>Planner trace <span>{live ? "In progress" : `${steps.length} ${steps.length === 1 ? "step" : "steps"}`}</span></summary>
+      <ol aria-live={live ? "polite" : undefined} aria-relevant="additions">
         {steps.map((step, index) => (
           <li key={step.step + index}>
             <span className={"trace-dot " + step.status} aria-hidden="true" />
@@ -240,22 +240,32 @@ export function ClarificationPrompt({ result, onChooseCity, onEditField }: {
 export default function PlanResult({
   result,
   busy,
+  traceSteps,
   preferQuiet,
   onChooseCity,
   onEditField,
 }: {
   result: PlanResponse | null;
   busy: boolean;
+  traceSteps: TraceStep[];
   preferQuiet: boolean;
   onChooseCity: (choice: CityChoice) => void;
   onEditField: (field: ClarificationField) => void;
 }) {
+  const trace = <Trace steps={traceSteps} live={busy} />;
   if (!result) {
+    if (busy) return (
+      <div className="result-content">
+        <h2 id="result-heading">Putting Saturday together</h2>
+        <p>Checking places, time and budget.</p>
+        {trace}
+      </div>
+    );
     return (
-      <div className="empty-result" aria-live="polite">
+      <div className="empty-result">
         <div className="empty-route" aria-hidden="true"><i /><i /><i /></div>
-        <h2 id="result-heading">{busy ? "Putting Saturday together" : "Your itinerary"}</h2>
-        <p>{busy ? "Checking places, time and budget." : "Generate a plan to see nearby stops, walking time and estimated costs."}</p>
+        <h2 id="result-heading">Your itinerary</h2>
+        <p>Generate a plan to see nearby stops, walking time and estimated costs.</p>
       </div>
     );
   }
@@ -285,5 +295,5 @@ export default function PlanResult({
         </>
       );
   }
-  return <div className="result-content">{content}<Trace steps={result.trace} /></div>;
+  return <div className="result-content">{busy && trace}{content}{!busy && trace}</div>;
 }

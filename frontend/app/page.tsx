@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import PlanResult, { ClarificationPrompt } from "./plan-result";
 import { createPlan, emptyForm, revisePlan, revisionEdits, toRequest } from "./plan-api";
-import type { CityChoice, ClarificationField, PlannerForm, PlanRequest, PlanResponse } from "./plan-api";
+import type { CityChoice, ClarificationField, PlannerForm, PlanRequest, PlanResponse, TraceStep } from "./plan-api";
 
 type PlanFeedback = Exclude<PlanResponse, { status: "planned" | "starter_plan" }>;
 
@@ -23,10 +23,13 @@ export default function Page() {
   const [revisionFeedback, setRevisionFeedback] = useState<PlanFeedback | null>(null);
   const [busy, setBusy] = useState(false);
   const [revising, setRevising] = useState(false);
+  const [liveTrace, setLiveTrace] = useState<TraceStep[]>([]);
   const [preferQuiet, setPreferQuiet] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const resultRef = useRef<HTMLElement>(null);
   const feedback = revisionFeedback ?? result;
+  const completedTrace = revisionFeedback?.trace.length ? revisionFeedback.trace : result?.trace;
+  const traceSteps = busy ? liveTrace : completedTrace ?? [];
   const fieldErrors = new Map<string, string>();
   if (feedback?.status === "invalid_input") {
     for (const [path, message] of Object.entries(feedback.field_errors)) {
@@ -37,12 +40,12 @@ export default function Page() {
   const canRevise = Boolean(accepted && revisionEdits(accepted.request, toRequest(form)));
 
   useEffect(() => {
-    if (!feedback || busy) return;
-    if (feedback.status === "invalid_input") {
+    if (!feedback && !busy) return;
+    if (!busy && feedback?.status === "invalid_input") {
       const invalidField = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
       if (focusInput(invalidField)) return;
     }
-    if (feedback.status === "needs_input") {
+    if (!busy && feedback?.status === "needs_input") {
       resultRef.current?.querySelector<HTMLElement>("[data-clarification]")?.focus();
     } else if (window.matchMedia("(max-width: 760px)").matches) {
       const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -61,8 +64,16 @@ export default function Page() {
     setBusy(true);
     setRevising(Boolean(changes));
     setRevisionFeedback(null);
+    setLiveTrace([]);
+    const steps: TraceStep[] = [];
+    function showStep(step: TraceStep) {
+      steps.push(step);
+      setLiveTrace([...steps]);
+    }
     try {
-      const response = accepted && changes ? await revisePlan(accepted.token, changes) : await createPlan(payload);
+      const response = accepted && changes
+        ? await revisePlan(accepted.token, changes, showStep)
+        : await createPlan(payload, showStep);
       if (response.status === "planned" || response.status === "starter_plan") {
         setResult(response);
         setAccepted({ request: payload, token: response.revision_token });
@@ -84,7 +95,7 @@ export default function Page() {
       const error: PlanFeedback = {
         status: "server_error",
         message: "The planner service is temporarily unreachable. Try again in a moment.",
-        trace: [],
+        trace: steps,
       };
       if (changes) setRevisionFeedback(error);
       else {
@@ -211,7 +222,7 @@ export default function Page() {
             </form>
           </section>
 
-          <section ref={resultRef} className="panel result-panel" aria-labelledby="result-heading" aria-busy={busy}>
+          <section ref={resultRef} className="panel result-panel" aria-labelledby="result-heading">
             {revisionFeedback && (
               <div className="revision-feedback">
                 {revisionFeedback.status === "needs_input" ? (
@@ -222,7 +233,7 @@ export default function Page() {
                 {revisionFeedback.status === "no_plan" && <p>{revisionFeedback.next_step}</p>}
               </div>
             )}
-            <PlanResult result={result} busy={busy} preferQuiet={preferQuiet} onChooseCity={chooseCity} onEditField={editClarification} />
+            <PlanResult result={result} busy={busy} traceSteps={traceSteps} preferQuiet={preferQuiet} onChooseCity={chooseCity} onEditField={editClarification} />
           </section>
         </div>
       </main>

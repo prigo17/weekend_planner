@@ -139,32 +139,64 @@ export function toRequest(form: PlannerForm): PlanRequest {
   };
 }
 
+const TRACE_MEDIA_TYPE = "application/x-ndjson";
+
+function readPlanResult(result: unknown): PlanResponse {
+  if (!result || typeof result !== "object" || !("status" in result) || typeof result.status !== "string" ||
+      !("trace" in result) || !Array.isArray(result.trace)) {
+    throw new Error("Unexpected planner response");
+  }
+  return result as PlanResponse;
+}
+
+async function readTrace(body: ReadableStream<Uint8Array>, onStep: (step: TraceStep) => void): Promise<PlanResponse> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("Planner stream ended before the result");
+      const lines = (pending + decoder.decode(value, { stream: true })).split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        if (event.type === "result") return readPlanResult(event.result);
+        if (event.type !== "trace" || typeof event.step?.step !== "string" || typeof event.step.summary !== "string" ||
+            !["ok", "warning", "error"].includes(event.step.status)) {
+          throw new Error("Unexpected planner event");
+        }
+        onStep(event.step);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 async function requestPlan(
   endpoint: string,
   request: PlanRequest | { revision_token: string; changes: PlanEdits },
+  onStep: (step: TraceStep) => void,
 ): Promise<PlanResponse> {
   const response = await fetch(endpoint, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: TRACE_MEDIA_TYPE },
     body: JSON.stringify(request),
   });
 
-  if (!response.headers.get("content-type")?.includes("application/json")) {
-    throw new Error("Unexpected planner response");
-  }
-  const result = await response.json();
-  if (typeof result?.status !== "string" || !Array.isArray(result.trace)) {
-    throw new Error("Unexpected planner response");
-  }
-  return result;
+  const mediaType = response.headers.get("content-type")?.split(";", 1)[0];
+  if (mediaType === "application/json") return readPlanResult(await response.json());
+  if (mediaType === TRACE_MEDIA_TYPE && response.body) return readTrace(response.body, onStep);
+  throw new Error("Unexpected planner response");
 }
 
-export function createPlan(request: PlanRequest): Promise<PlanResponse> {
-  return requestPlan("/api/plan", request);
+export function createPlan(request: PlanRequest, onStep: (step: TraceStep) => void): Promise<PlanResponse> {
+  return requestPlan("/api/plan", request, onStep);
 }
 
-export function revisePlan(token: string, changes: PlanEdits): Promise<PlanResponse> {
-  return requestPlan("/api/plan/revise", { revision_token: token, changes });
+export function revisePlan(token: string, changes: PlanEdits, onStep: (step: TraceStep) => void): Promise<PlanResponse> {
+  return requestPlan("/api/plan/revise", { revision_token: token, changes }, onStep);
 }
 
 function comparableDuration(value: string | number): string | number {
