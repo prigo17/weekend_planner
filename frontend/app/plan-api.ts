@@ -9,6 +9,7 @@ export type PlanRequest = {
   mood: string;
   interests: string[];
   constraints: string[];
+  skip_interest_question?: true;
 };
 
 export type PlannerForm = {
@@ -24,6 +25,7 @@ export type PlannerForm = {
   vegetarian: boolean;
   quiet: boolean;
   other_constraints: string;
+  skip_interest_question: boolean;
 };
 
 export type TraceStep = {
@@ -87,13 +89,13 @@ export type StarterOutline = {
   trade_off?: string;
 };
 export type CityChoice = { label: string; city: string; region?: string; country_code: string };
-export type ClarificationField = "city" | "constraints";
+export type ClarificationField = "city" | "constraints" | "interests";
 export type PlanEdits = Partial<Pick<PlanRequest, "budget" | "start_time" | "available_time">>;
 
 export type PlanResponse = { trace: TraceStep[] } & (
   | { status: "planned"; plan: Itinerary; mode: "ai" | "fallback"; fallback_reason?: FallbackReason; revision_token: string }
   | { status: "starter_plan"; outline: StarterOutline; reason: StarterReason; revision_token: string }
-  | { status: "needs_input"; field: ClarificationField; question: string; choices?: CityChoice[] }
+  | { status: "needs_input"; field: ClarificationField; question: string; choices?: CityChoice[]; suggested_interests?: string[] }
   | { status: "no_plan"; field: string; message: string; next_step: string }
   | { status: "invalid_input"; message: string; field_errors: Record<string, string> }
   | { status: "revision_expired"; message: string }
@@ -113,6 +115,7 @@ export const emptyForm: PlannerForm = {
   vegetarian: false,
   quiet: false,
   other_constraints: "",
+  skip_interest_question: false,
 };
 
 function entries(value: string): string[] {
@@ -136,6 +139,7 @@ export function toRequest(form: PlannerForm): PlanRequest {
     mood: form.mood.trim(),
     interests: entries(form.interests),
     constraints,
+    ...(form.skip_interest_question ? { skip_interest_question: true } : {}),
   };
 }
 

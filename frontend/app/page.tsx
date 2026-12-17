@@ -8,6 +8,12 @@ import type { CityChoice, ClarificationField, PlannerForm, PlanRequest, PlanResp
 
 type PlanFeedback = Exclude<PlanResponse, { status: "planned" | "starter_plan" }>;
 
+const clarificationInputs: Record<ClarificationField, string> = {
+  city: "region",
+  constraints: "other_constraints",
+  interests: "interests",
+};
+
 function focusInput(input: HTMLElement | null | undefined) {
   if (!input) return false;
   const details = input.closest("details");
@@ -54,7 +60,11 @@ export default function Page() {
   }, [busy, feedback]);
 
   function setField<Key extends keyof PlannerForm>(key: Key, value: PlannerForm[Key]) {
-    setForm((previous) => ({ ...previous, [key]: value }));
+    setForm((previous) => ({
+      ...previous,
+      [key]: value,
+      skip_interest_question: key === "mood" || key === "interests" ? false : previous.skip_interest_question,
+    }));
   }
 
   async function generate(fields: PlannerForm) {
@@ -118,7 +128,17 @@ export default function Page() {
   }
 
   function editClarification(field: ClarificationField) {
-    focusInput(document.getElementById(field === "constraints" ? "other_constraints" : "region"));
+    focusInput(document.getElementById(clarificationInputs[field]));
+  }
+
+  function chooseInterest(interest: string | null) {
+    const preferences = {
+      ...form,
+      interests: interest ?? form.interests,
+      skip_interest_question: interest === null,
+    };
+    setForm(preferences);
+    void generate(preferences);
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -226,14 +246,14 @@ export default function Page() {
             {revisionFeedback && (
               <div className="revision-feedback">
                 {revisionFeedback.status === "needs_input" ? (
-                  <ClarificationPrompt result={revisionFeedback} onChooseCity={chooseCity} onEditField={editClarification} />
+                  <ClarificationPrompt result={revisionFeedback} busy={busy} onChooseCity={chooseCity} onChooseInterest={chooseInterest} onEditField={editClarification} />
                 ) : (
                   <p role="alert">{fieldErrors.get("revision_token") ?? revisionFeedback.message}</p>
                 )}
                 {revisionFeedback.status === "no_plan" && <p>{revisionFeedback.next_step}</p>}
               </div>
             )}
-            <PlanResult result={result} busy={busy} traceSteps={traceSteps} preferQuiet={preferQuiet} onChooseCity={chooseCity} onEditField={editClarification} />
+            <PlanResult result={result} busy={busy} traceSteps={traceSteps} preferQuiet={preferQuiet} onChooseCity={chooseCity} onChooseInterest={chooseInterest} onEditField={editClarification} />
           </section>
         </div>
       </main>

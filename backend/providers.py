@@ -400,7 +400,7 @@ class OpenAIPlanner:
                     "max_output_tokens": 1200,
                     "instructions": ITINERARY_INSTRUCTIONS,
                     "input": json.dumps({
-                        **request.model_dump(mode="json"),
+                        **request.model_dump(mode="json", exclude={"skip_interest_question"}),
                         "target_visit_minutes": target_minutes,
                     }),
                     "text": {

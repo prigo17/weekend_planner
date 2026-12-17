@@ -453,6 +453,20 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([step["activity"] for step in steps], ["Example Garden"])
         self.assertEqual((steps[0]["start_time"], steps[0]["end_time"], steps[0]["spend_cap"]), ("23:30", "24:00", 0))
 
+    async def test_vague_request_asks_before_contacting_providers(self):
+        request = {**PUNE_REQUEST, "mood": "Anything nice", "interests": []}
+        question = await self.plan(request)
+        self.assertEqual(question["status"], "needs_input")
+        self.assertEqual(question["field"], "interests")
+        self.assertEqual(self.calls, [])
+
+        plan = await self.plan({**request, "skip_interest_question": True})
+        self.assertEqual(plan["status"], "planned")
+        model_call = next(call for call in self.calls if call.url.host == "api.openai.com")
+        preferences = json.loads(json.loads(model_call.content)["input"])
+        self.assertEqual(preferences["interests"], [])
+        self.assertNotIn("skip_interest_question", preferences)
+
     async def test_ambiguous_city_offers_choices_before_searching(self):
         self.cities.append(city_data(place_id="other-city", region="Example region"))
         result = await self.plan()

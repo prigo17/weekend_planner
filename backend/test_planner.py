@@ -92,10 +92,60 @@ class FullPlanTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(step["checks"])
 
     async def test_unsupported_constraint_gets_a_focused_question(self):
-        result = (await self.plan(constraints=["step-free throughout"])).json()
+        result = (await self.plan(mood="Anything nice", interests=[], constraints=["step-free throughout"])).json()
         self.assertEqual(result["status"], "needs_input")
         self.assertEqual(result["field"], "constraints")
         self.assertIn("step-free", result["question"])
+
+    async def test_one_interest_question_and_distinct_starters_for_its_answers(self):
+        preferences = {"city": "Jaipur", "mood": "Anything nice!", "budget": 500, "available_time": "2 hours"}
+        response = await self.plan(**preferences, interests=["Open to suggestions"])
+        self.assertEqual(response.status_code, 200)
+        question = response.json()
+        self.assertEqual(question["status"], "needs_input")
+        self.assertEqual(question["field"], "interests")
+        self.assertEqual([step["step"] for step in question["trace"]], ["parse_user_preferences", "clarify_interests"])
+        self.assertNotIn("revision_token", question)
+
+        for interest, search in (
+            ("Sightseeing", "historic landmarks and tourist attractions"),
+            ("Outdoor walks", "public parks"),
+            ("Museums", "museums and art galleries"),
+        ):
+            with self.subTest(interest=interest):
+                self.assertIn(interest, question["suggested_interests"])
+                result = (await self.plan(**preferences, interests=[interest])).json()
+                self.assertEqual(result["status"], "starter_plan")
+                self.assertIn(search, result["outline"]["steps"][0]["activity"])
+                self.assertEqual(result["outline"]["window_end"], "12:00")
+                self.assertLessEqual(sum(step["spend_cap"] for step in result["outline"]["steps"]), 500)
+
+    async def test_specific_or_explicitly_open_preferences_plan_without_a_question(self):
+        for mood, interests in (
+            ("Anything nice", ["A pottery class"]),
+            ("Lunch and a walk", []),
+            ("Anything nice, ideally a pottery class", []),
+            ("Surprise me", []),
+        ):
+            with self.subTest(mood=mood, interests=interests):
+                result = (await self.plan(city="Jaipur", mood=mood, interests=interests)).json()
+                self.assertEqual(result["status"], "starter_plan")
+                self.assertNotIn("clarify_interests", [step["step"] for step in result["trace"]])
+
+    async def test_surprise_me_bypasses_the_question_and_supports_revisions(self):
+        payload = {"city": "Jaipur", "mood": "Something fun", "interests": []}
+        question = (await self.plan(**payload)).json()
+        self.assertEqual(question["field"], "interests")
+
+        plan = (await self.plan(**payload, skip_interest_question=True)).json()
+        self.assertEqual(plan["status"], "starter_plan")
+        response = await self.client.post("/api/plan/revise", json={
+            "revision_token": plan["revision_token"], "changes": {"budget": 500, "available_time": 90},
+        })
+        revised = response.json()
+        self.assertEqual(revised["status"], "starter_plan")
+        self.assertEqual(revised["outline"]["window_end"], "11:30")
+        self.assertLessEqual(sum(step["spend_cap"] for step in revised["outline"]["steps"]), 500)
 
     async def test_invalid_input_gets_field_errors(self):
         for change, field in (
@@ -105,6 +155,7 @@ class FullPlanTests(unittest.IsolatedAsyncioTestCase):
             ({"budget": True}, "budget"),
             ({"budget": -1}, "budget"),
             ({"country_code": "US"}, "currency"),
+            ({"skip_interest_question": "yes"}, "skip_interest_question"),
         ):
             with self.subTest(change=change):
                 response = await self.plan(**change)

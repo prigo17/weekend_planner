@@ -217,21 +217,42 @@ function StarterCard({ outline, reason }: { outline: StarterOutline; reason: Sta
   );
 }
 
-export function ClarificationPrompt({ result, onChooseCity, onEditField }: {
-  result: Extract<PlanResponse, { status: "needs_input" }>;
+type ClarificationActions = {
   onChooseCity: (choice: CityChoice) => void;
+  onChooseInterest: (interest: string | null) => void;
   onEditField: (field: ClarificationField) => void;
+};
+
+const editLabels: Record<ClarificationField, string> = {
+  city: "Edit location",
+  constraints: "Edit constraint",
+  interests: "Edit interests",
+};
+
+export function ClarificationPrompt({ result, busy, onChooseCity, onChooseInterest, onEditField }: ClarificationActions & {
+  result: Extract<PlanResponse, { status: "needs_input" }>;
+  busy: boolean;
 }) {
   return (
     <>
       <p data-clarification tabIndex={-1}>{result.question}</p>
       {result.choices?.map((choice) => (
-        <button className="button secondary choice" key={choice.label} type="button" onClick={() => onChooseCity(choice)}>
+        <button className="button secondary choice" key={choice.label} type="button" disabled={busy} onClick={() => onChooseCity(choice)}>
           {choice.label}
         </button>
       ))}
-      <button className="button secondary choice" type="button" onClick={() => onEditField(result.field)}>
-        {result.field === "constraints" ? "Edit constraint" : "Edit location"}
+      {result.suggested_interests?.map((interest) => (
+        <button className="button secondary choice" key={interest} type="button" disabled={busy} onClick={() => onChooseInterest(interest)}>
+          {interest}
+        </button>
+      ))}
+      {result.field === "interests" && (
+        <button className="button secondary choice" type="button" disabled={busy} onClick={() => onChooseInterest(null)}>
+          Surprise me
+        </button>
+      )}
+      <button className="button secondary choice" type="button" disabled={busy} onClick={() => onEditField(result.field)}>
+        {editLabels[result.field]}
       </button>
     </>
   );
@@ -243,14 +264,13 @@ export default function PlanResult({
   traceSteps,
   preferQuiet,
   onChooseCity,
+  onChooseInterest,
   onEditField,
-}: {
+}: ClarificationActions & {
   result: PlanResponse | null;
   busy: boolean;
   traceSteps: TraceStep[];
   preferQuiet: boolean;
-  onChooseCity: (choice: CityChoice) => void;
-  onEditField: (field: ClarificationField) => void;
 }) {
   const trace = <Trace steps={traceSteps} live={busy} />;
   if (!result) {
@@ -282,7 +302,7 @@ export default function PlanResult({
       content = (
         <>
           <h2 id="result-heading">One detail to confirm</h2>
-          <ClarificationPrompt result={result} onChooseCity={onChooseCity} onEditField={onEditField} />
+          <ClarificationPrompt result={result} busy={busy} onChooseCity={onChooseCity} onChooseInterest={onChooseInterest} onEditField={onEditField} />
         </>
       );
       break;

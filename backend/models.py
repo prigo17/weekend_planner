@@ -40,6 +40,7 @@ class PlanRequest(BaseModel):
     mood: Annotated[str, Field(min_length=1, max_length=300)]
     interests: list[ShortText] = Field(max_length=12)
     constraints: list[ShortText] = Field(max_length=12)
+    skip_interest_question: bool = Field(default=False, strict=True)
 
     @field_validator("country_code", mode="before")
     @classmethod
@@ -260,9 +261,10 @@ class CityChoice(BaseModel):
 
 class NeedsInput(Result):
     status: Literal["needs_input"] = "needs_input"
-    field: str
+    field: Literal["city", "constraints", "interests"]
     question: str
     choices: list[CityChoice] | None = None
+    suggested_interests: list[ShortText] | None = None
 
 
 class NoPlan(Result):

@@ -68,6 +68,12 @@ STOP_LABELS = {
 }
 VEGETARIAN = {"vegetarian", "veg", "vegetarian food", "vegetarian options"}
 QUIET = {"avoid crowded places", "avoid crowds", "prefer quiet places", "low crowds", "quiet"}
+# Match only generic phrases so new activities and detailed descriptions go straight to the planner.
+VAGUE_PREFERENCE = re.compile(
+    r"(?:(?:i want to do|i feel like|looking for|up for) )?"
+    r"(?:(?:anything|something)(?: (?:different|fun|good|interesting|new|nice|to do))?"
+    r"|not sure|no preference|open to (?:anything|suggestions)|whatever(?: works)?|fun|things to do)"
+)
 LUNCH_START = 12 * 60
 MAX_BACKUP_SEARCHES = 3
 MAX_ROUTE_REPAIRS = 2
@@ -145,6 +151,22 @@ def validate_constraints(request: PlanRequest, trace: PlannerTrace) -> NeedsInpu
             trace=trace.steps,
         )
     return None
+
+
+def clarify_interests(request: PlanRequest, trace: PlannerTrace) -> NeedsInput | None:
+    if request.skip_interest_question:
+        return None
+    for preference in (request.mood, *request.interests):
+        words = " ".join(re.findall(r"\w+", preference.casefold()))
+        if words and not VAGUE_PREFERENCE.fullmatch(words):
+            return None
+    trace.add("clarify_interests", "Asked what activity to plan around.", "warning")
+    return NeedsInput(
+        field="interests",
+        question="What would you most like to do on Saturday?",
+        suggested_interests=["Sightseeing", "Outdoor walks", "Museums"],
+        trace=trace.steps,
+    )
 
 
 def schedule(
@@ -949,6 +971,8 @@ async def demo_plan(
 async def generate_plan(request: PlanRequest, providers: Providers, trace: PlannerTrace) -> PlanningRun:
     trace.add("parse_user_preferences", f"Read a {request.available_time}-minute Saturday window.")
     if clarification := validate_constraints(request, trace):
+        return PlanningRun(clarification)
+    if clarification := clarify_interests(request, trace):
         return PlanningRun(clarification)
 
     (draft, model_timed_out), cities = await asyncio.gather(

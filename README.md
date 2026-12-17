@@ -59,6 +59,7 @@ FastAPI derives a revision signing key from the configured server-side provider 
 - Try **Udupi** with the keys unset to exercise the starter time blocks, spending caps, and local search links.
 - Change an existing plan's duration to `26 hours`. Check that **Available time** receives focus, the message gives the accepted range, and the itinerary and edits are preserved. A four-hour window starting at 23:00 should instead explain the Saturday midnight boundary.
 - Enter `step-free throughout` as a constraint. Check that the clarification keeps your inputs and **Edit constraint** returns focus to the constraint field. For an ambiguous city, check that the choices are available and **Edit location** opens the state or region input.
+- Enter **Anything nice** as the mood and leave interests blank. Check that the planner asks what you want to do. Select **Museums** to generate from that interest, use **Edit interests** to add your own, or select **Surprise me** to proceed with the original preferences. A specific request such as **Lunch and a walk** proceeds directly.
 
 Run the API tests, frontend build and type checks from the repository root.
 
@@ -74,7 +75,7 @@ India is the primary market and acceptance target. The app defaults to India and
 
 ## Functional requirements
 
-1. **Collect preferences.** Provide a form for the six assignment inputs, with an editable local Saturday start time that defaults to 10:00.
+1. **Collect preferences.** Provide a form for the six assignment inputs, with an editable local Saturday start time that defaults to 10:00. When the activity preferences contain only generic phrases such as “anything nice,” ask one activity question before drafting. The user can choose an interest, enter their own, or let the planner choose.
 2. **Resolve the city.** Accept city names and aliases such as Bangalore and Bengaluru. If the location is ambiguous, ask the user to choose a match or add a state or region. Keep their other inputs in the form.
 3. **Create a named itinerary.** GPT proposes an ordered outing of up to five stops in one walkable area, with visit lengths and nearby backups. Show each verified stop's name, address, Maps link, scheduled time, cost information, and reason for the visit.
 4. **Check the schedule and budget.** Each visit must fit the listing's usual Saturday hours, and every walking leg must fit the local window. Aim to use most of the window and show any flexible time. Keep listed upper prices and any spending caps within the per-person budget. Label caps for unlisted entry or meal costs so the user can check them.
@@ -131,6 +132,7 @@ For assignment evaluation, the Maps Demo Key covers Geocoding v4, Places API (Ne
 | `mood` | String | Required short text describing how the user feels or what pace they want. |
 | `interests` | String array | Required. An empty array means the user is open to suggestions. |
 | `constraints` | String array | Required. An empty array means the user has supplied no extra constraints. |
+| `skip_interest_question` | Boolean | Optional, defaults to `false`. Send `true` when the user chooses to leave the activity selection to the planner. |
 
 The assignment example is valid as submitted.
 
@@ -169,7 +171,7 @@ Every response includes `status` and a `trace` array. The trace can be empty whe
 | --- | --- | --- |
 | `200` | `planned` | `plan` contains the itinerary and its source. `mode` identifies a GPT draft or the rules fallback. An optional `fallback_reason` explains degraded results, including `model_timeout`. Includes a fresh `revision_token`. |
 | `200` | `starter_plan` | `outline` is a complete starter outline. `reason` is `sparse_data`, `lookup_unavailable`, `lookup_timeout`, or `places_quota_exhausted`. `outline.source: "ai"` identifies unverified GPT suggestions. Includes a fresh `revision_token`. |
-| `200` | `needs_input` | `field` identifies the input to clarify. `question` is a single actionable prompt. Optional `choices` contain a display `label`, `city`, `region` when known, and `country_code`. |
+| `200` | `needs_input` | `field` is `city`, `constraints`, or `interests`. `question` is a single actionable prompt. Optional city `choices` contain a display `label`, `city`, `region` when known, and `country_code`. An interests question includes `suggested_interests` to use in a new plan request. |
 | `200` | `no_plan` | `field` identifies the input limiting the itinerary. `message` explains the blocker and `next_step` suggests one change. |
 | `400` | `invalid_input` | `message` and `field_errors`, keyed by input name. Use `_request` for malformed JSON, `revision_token` for an invalid token, and `changes` for an empty edit. Use paths such as `changes.budget` for errors in individual edits. |
 | `410` | `revision_expired` | Revision only. A `message` indicates the token expired. The form can send its current inputs to `POST /api/plan` to generate a fresh result. |
@@ -195,8 +197,9 @@ The token carries the merged inputs, any available preference interpretation, th
 flowchart TD
     Form["Next.js planner form"] -->|"Generate"| Validate["FastAPI validates and normalises input"]
     Form -->|"Apply edits"| Revise["Verify token and reuse city, preferences and stop IDs"]
+    Validate -->|"Missing activity preference or unclear constraint"| Clarify["Ask one clarifying question"]
     Validate --> Context["Resolve city and draft an ordered itinerary with GPT"]
-    Context --> Clarify["Ask one clarifying question"]
+    Context -->|"City needs clarification"| Clarify
     Context --> Search["Verify named stops and nearby alternatives with Places"]
     Context -->|"City lookup unavailable"| Starter["Return a starter plan"]
     Search --> Build["Confirm walking legs and schedule the verified visits"]
@@ -230,7 +233,7 @@ When reusing a named itinerary, refresh the listing details by Place ID and vali
 | A lookup or walking leg fails, and a shorter itinerary still fits | Return the valid shorter itinerary and record the failed step. |
 | Google Places confirms its daily Text Search limit | Skip additional Text Search requests for that planning run. Show the quota reason and return the usable verified portion or an AI starter plan when a draft is available. |
 | Listings are sparse, required details are missing, or a provider is unavailable | Return a starter plan with the reason and the checks needed before visiting. Use the starter plan when a sightseeing request would otherwise return only a meal. |
-| The city is ambiguous or a mandatory constraint needs clarification | Ask one question and keep the form filled in. |
+| The city, a mandatory constraint, or a vague activity preference needs clarification | Ask one question and keep the form filled in. |
 | Available options are known to conflict with the requested budget, time, or constraints | Return `no_plan` with the blocker and one suggested change. |
 
 A starter plan gives the user time blocks that fit their Saturday window, search links for relevant activities in their city, and suggested spend caps that sum to at most their budget. When Maps is unavailable and GPT provided a draft, use its named stops as suggestions and explicitly ask users to check hours, prices, travel time and any vegetarian requirement. A budget or time revision recalculates the blocks from the saved draft. When city lookup is unavailable, build the search links from the location the user entered. [Google Maps search links](https://developers.google.com/maps/documentation/urls/get-started)
