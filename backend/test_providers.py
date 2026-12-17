@@ -182,6 +182,7 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([stop["place_id"] for stop in plan["stops"]], ["sample-park", "sample-cafe"])
         self.assertEqual(plan["stops"][1]["walking_minutes_from_previous"], 10)
         self.assertEqual(plan["estimated_cost"]["max"], 280)
+        self.assertNotIn("trade_off", plan)
         geocode = next(call for call in self.calls if call.url.host == "geocode.googleapis.com")
         self.assertEqual(geocode.extensions["timeout"]["connect"], 6.0)
         self.assertEqual(geocode.extensions["timeout"]["read"], 3.0)
@@ -213,6 +214,7 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "planned")
         self.assertEqual(len(result["plan"]["stops"]), 1)
         self.assertTrue(any(step["step"] == "check_walking_routes" and step["status"] == "warning" for step in result["trace"]))
+        self.assertIn("the walking checks changed which stops could fit together", result["plan"]["trade_off"])
 
     async def test_unbounded_prices_get_a_starter_outline_with_listing_link(self):
         self.model_times_out = True
@@ -418,10 +420,23 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         revised = response.json()
         self.assertEqual(revised["outline"]["source"], "ai")
+        self.assertEqual((revised["outline"]["window_start"], revised["outline"]["window_end"]), ("10:00", "13:00"))
         steps = revised["outline"]["steps"]
         self.assertEqual([step["activity"] for step in steps], ["Example Palace", "Example Café"])
         self.assertLessEqual(sum(step["spend_cap"] for step in steps), 500)
         self.assertLessEqual(steps[-1]["end_time"], "13:00")
+        self.assertEqual(self.calls, [])
+
+        response = await self.client.post("/api/plan/revise", json={
+            "revision_token": revised["revision_token"],
+            "changes": {"available_time": "1 hour"},
+        })
+        self.assertEqual(response.status_code, 200)
+        shortened = response.json()["outline"]
+        self.assertEqual((shortened["window_start"], shortened["window_end"]), ("10:00", "11:00"))
+        self.assertEqual([step["activity"] for step in shortened["steps"]], ["Example Palace"])
+        self.assertTrue(shortened["trade_off"].startswith("Lunch was left out because this outing ends by noon."))
+        self.assertIn("A music stop and an outdoor walk were left out because", shortened["trade_off"])
         self.assertEqual(self.calls, [])
 
     async def test_ai_only_starter_respects_zero_budget_and_midnight_boundary(self):

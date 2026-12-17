@@ -47,6 +47,42 @@ function minutesBetween(start: string, end: string) {
   return (endHour - startHour) * 60 + endMinute - startMinute;
 }
 
+function PlanSummary({ minutes, windowStart, windowEnd, stopCount, timeLabel, timeNote, spendLabel, spend, spendDetails = [], tradeOff }: {
+  minutes: number;
+  windowStart?: string;
+  windowEnd?: string;
+  stopCount: number;
+  timeLabel: string;
+  timeNote?: string;
+  spendLabel: string;
+  spend: string;
+  spendDetails?: string[];
+  tradeOff?: string;
+}) {
+  const windowMinutes = windowStart && windowEnd ? minutesBetween(windowStart, windowEnd) : undefined;
+  return (
+    <div className="plan-summary">
+      <dl className="summary-grid">
+        <div>
+          <dt>{timeLabel}</dt>
+          <dd>{durationLabel(minutes)}{windowMinutes !== undefined && ` of ${durationLabel(windowMinutes)}`}</dd>
+          <dd className="summary-detail">
+            {windowStart && windowEnd && `${windowStart}–${windowEnd} · `}
+            {stopCount} {stopCount === 1 ? "stop" : "stops"}
+          </dd>
+          {timeNote && <dd className="summary-detail">{timeNote}</dd>}
+        </div>
+        <div>
+          <dt>{spendLabel}</dt>
+          <dd>{spend}</dd>
+          {spendDetails.map((detail) => <dd className="summary-detail" key={detail}>{detail}</dd>)}
+        </div>
+      </dl>
+      {tradeOff && <p className="summary-trade-off">{tradeOff}</p>}
+    </div>
+  );
+}
+
 function ItineraryCard({ plan, preferQuiet, fallbackReason }: {
   plan: Itinerary;
   preferQuiet: boolean;
@@ -57,6 +93,12 @@ function ItineraryCard({ plan, preferQuiet, fallbackReason }: {
   const reservedBudget = entryBudget + mealBudget;
   const hasListedCosts = plan.stops.some((stop) => stop.entry_fee_cap === undefined && stop.meal_budget_cap === undefined);
   const listedCosts = { min: plan.estimated_cost.min, max: plan.estimated_cost.max - reservedBudget };
+  const spendDetails = [];
+  if (reservedBudget && hasListedCosts) {
+    spendDetails.push(listedCosts.max ? `${costRange(listedCosts, plan.currency)} in listed prices` : "Listed stops are free");
+  }
+  if (entryBudget > 0) spendDetails.push(`${money(entryBudget, plan.currency)} reserved for unlisted entry fees`);
+  if (mealBudget > 0) spendDetails.push(`${money(mealBudget, plan.currency)} reserved for unlisted meal prices`);
   const lastStop = plan.stops.at(-1);
   const remaining = lastStop && plan.window_end ? minutesBetween(lastStop.end_time, plan.window_end) : 0;
   return (
@@ -69,20 +111,18 @@ function ItineraryCard({ plan, preferQuiet, fallbackReason }: {
         <span className="source-tag">{plan.source === "demo" ? "Bengaluru demo data" : "Google Maps"}</span>
       </div>
       {fallbackReason && <p className="result-note" role="status">{fallbackMessages[fallbackReason]}</p>}
-      <dl className="summary-grid">
-        <div>
-          <dt>{reservedBudget ? "Listed costs" : "Estimated spend"}</dt>
-          <dd>{hasListedCosts ? costRange(listedCosts, plan.currency) : "Pending"}</dd>
-        </div>
-        <div>
-          <dt>{plan.scheduled_minutes === undefined ? "Outing length" : "Planned time"}</dt>
-          <dd>{durationLabel(plan.scheduled_minutes ?? plan.duration_minutes)}</dd>
-        </div>
-        <div><dt>Stops</dt><dd>{plan.stops.length}</dd></div>
-      </dl>
-      {plan.window_start && plan.window_end && (
-        <p className="result-note">{plan.window_start}–{plan.window_end} Saturday window. Planned time includes visits and walks.</p>
-      )}
+      <PlanSummary
+        minutes={plan.scheduled_minutes ?? plan.duration_minutes}
+        windowStart={plan.window_start}
+        windowEnd={plan.window_end}
+        stopCount={plan.stops.length}
+        timeLabel={plan.scheduled_minutes === undefined ? "Outing length" : "Planned time"}
+        timeNote={plan.scheduled_minutes === undefined ? undefined : "Includes visits and walks"}
+        spendLabel={reservedBudget ? "Planned spend per person" : "Estimated spend per person"}
+        spend={reservedBudget ? `Up to ${money(plan.estimated_cost.max, plan.currency)}` : costRange(listedCosts, plan.currency)}
+        spendDetails={spendDetails}
+        tradeOff={plan.trade_off}
+      />
       <ol className="timeline">
         {plan.stops.map((stop, index) => {
           const previousEnd = plan.stops[index - 1]?.end_time ?? plan.window_start;
@@ -116,13 +156,6 @@ function ItineraryCard({ plan, preferQuiet, fallbackReason }: {
       {remaining > 0 && (
         <p className="result-note">{durationLabel(remaining)} of flexible time after the last stop, until {plan.window_end}.</p>
       )}
-      {entryBudget > 0 && (
-        <p className="result-note">This plan sets aside {money(entryBudget, plan.currency)} of your budget for entry fees to check.</p>
-      )}
-      {mealBudget > 0 && (
-        <p className="result-note">This plan sets aside {money(mealBudget, plan.currency)} for meals with prices to check.</p>
-      )}
-      {plan.trade_off && <p className="result-note">{plan.trade_off}</p>}
       {preferQuiet && <p className="result-note">Crowd levels are unverified. The planner favours quieter types of activities where possible.</p>}
       <p className="result-note">Times are local. Costs and walking times are estimates. Check opening hours before you go.</p>
       {plan.source === "google" && (
@@ -134,6 +167,8 @@ function ItineraryCard({ plan, preferQuiet, fallbackReason }: {
 
 function StarterCard({ outline, reason }: { outline: StarterOutline; reason: StarterReason }) {
   const aiDraft = outline.source === "ai";
+  const minutes = outline.steps.reduce((total, step) => total + minutesBetween(step.start_time, step.end_time), 0);
+  const totalCap = outline.steps.reduce((total, step) => total + step.spend_cap, 0);
   return (
     <>
       <p className="result-kicker">{aiDraft ? "AI starter plan" : "Starter plan"}</p>
@@ -144,6 +179,17 @@ function StarterCard({ outline, reason }: { outline: StarterOutline; reason: Sta
           ? "AI-suggested stops and times. Verify the places, opening hours, prices and travel before you go."
           : "Use these time blocks and spend caps as a starting point."}
       </p>
+      <PlanSummary
+        minutes={minutes}
+        windowStart={outline.window_start}
+        windowEnd={outline.window_end}
+        stopCount={outline.steps.length}
+        timeLabel="Suggested visit time"
+        timeNote="Check travel between stops"
+        spendLabel="Suggested spending cap per person"
+        spend={`Up to ${money(totalCap, outline.currency)}`}
+        tradeOff={outline.trade_off}
+      />
       <ol className="timeline">
         {outline.steps.map((step, index) => (
           <li key={step.start_time}>

@@ -77,7 +77,15 @@ type StarterStep = {
 
 export type StarterReason = "sparse_data" | "lookup_unavailable" | "lookup_timeout" | "places_quota_exhausted";
 export type FallbackReason = StarterReason | "model_timeout";
-export type StarterOutline = { location: string; currency: string; steps: StarterStep[]; source?: "ai" };
+export type StarterOutline = {
+  location: string;
+  currency: string;
+  window_start?: string;
+  window_end?: string;
+  steps: StarterStep[];
+  source?: "ai";
+  trade_off?: string;
+};
 export type CityChoice = { label: string; city: string; region?: string; country_code: string };
 export type PlanEdits = Partial<Pick<PlanRequest, "budget" | "start_time" | "available_time">>;
 

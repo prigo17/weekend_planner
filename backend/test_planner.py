@@ -41,6 +41,9 @@ class FullPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan["currency"], "INR")
         self.assertEqual([s["name"] for s in plan["stops"]], ["Cubbon Park", "Airlines Hotel"])
         self.assertIn("vegetarian", plan["stops"][1]["why_it_fits"])
+        self.assertEqual(plan["scheduled_minutes"], 105)
+        self.assertEqual((plan["window_start"], plan["window_end"]), ("10:00", "14:00"))
+        self.assertIn("A music stop was left out", plan["trade_off"])
         self.assertLessEqual(plan["estimated_cost"]["max"], 2000)
         self.assertEqual(plan["estimated_cost"]["max"], sum(s["estimated_cost"]["max"] for s in plan["stops"]))
         previous_end = 600
@@ -56,6 +59,12 @@ class FullPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "planned")
         self.assertEqual(result["plan"]["estimated_cost"], {"min": 0, "max": 0})
         self.assertEqual([s["name"] for s in result["plan"]["stops"]], ["Cubbon Park"])
+        self.assertIn("A meal was left out because adding it to these stops would exceed your budget", result["plan"]["trade_off"])
+
+    async def test_a_closed_activity_explains_why_only_food_fits(self):
+        result = (await self.plan(start_time="18:00", available_time="90 minutes", interests=["walks", "food"])).json()
+        self.assertEqual([stop["name"] for stop in result["plan"]["stops"]], ["Airlines Hotel"])
+        self.assertIn("An outdoor walk was left out because the listed hours and visit lengths", result["plan"]["trade_off"])
 
     async def test_short_window_keeps_a_single_visit(self):
         result = (await self.plan(city="Bengaluru", available_time=30)).json()
@@ -75,6 +84,7 @@ class FullPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["reason"], "lookup_unavailable")
         outline = result["outline"]
         self.assertTrue(outline["location"].startswith("Udupi"))
+        self.assertEqual((outline["window_start"], outline["window_end"]), ("10:00", "11:30"))
         self.assertLessEqual(sum(s["spend_cap"] for s in outline["steps"]), 500)
         for step in outline["steps"]:
             self.assertIn("Udupi", step["search_url"])

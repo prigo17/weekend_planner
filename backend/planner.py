@@ -37,7 +37,7 @@ from models import (
 from providers import GoogleMaps, Providers, ProviderTimeout, ProviderUnavailable
 
 
-ACTIVITY_TERMS = {
+ACTIVITY_TERMS: dict[Category, tuple[str, ...]] = {
     "sightseeing": (
         "sightseeing", "monument", "monuments", "landmark", "landmarks", "scenic", "viewpoint", "viewpoints",
         "fort", "forts", "palace", "palaces", "architecture", "photography", "photos", "pictures",
@@ -56,6 +56,15 @@ SEARCH_TERMS = {
     "books": "bookshops",
     "music": "record stores",
     "market": "local markets",
+}
+STOP_LABELS = {
+    "sightseeing": "a sightseeing stop",
+    "park": "an outdoor walk",
+    "museum": "a museum or gallery visit",
+    "books": "a bookshop stop",
+    "music": "a music stop",
+    "market": "a market visit",
+    "food": "a meal",
 }
 VEGETARIAN = {"vegetarian", "veg", "vegetarian food", "vegetarian options"}
 QUIET = {"avoid crowded places", "avoid crowds", "prefer quiet places", "low crowds", "quiet"}
@@ -81,7 +90,7 @@ def add_trace(trace: list[TraceStep], step: str, summary: str, status="ok") -> N
     trace.append(TraceStep(step=step, status=status, summary=summary))
 
 
-def interest_categories(request: PlanRequest) -> list[str]:
+def interest_categories(request: PlanRequest) -> list[Category]:
     categories = []
     for interest in request.interests:
         words = set(re.findall(r"\w+", interest.casefold()))
@@ -314,8 +323,69 @@ def fit_reason(place: Place, intent: Intent, request: PlanRequest) -> str:
     return reasons[place.category]
 
 
+def missed_interests(request: PlanRequest, included: set[Category]) -> list[Category]:
+    requested = interest_categories(request)
+    if requests_lunch(request) and "food" not in requested:
+        requested.insert(0, "food")
+    return [category for category in requested if category not in included]
+
+
+def trade_off_note(request: PlanRequest, missing: list[Category], reasons: dict[Category, str]) -> str | None:
+    notes = []
+    groups: dict[str | None, list[str]] = {}
+    lunch = requests_lunch(request)
+    for category in missing:
+        if category == "food" and lunch and request.end <= LUNCH_START:
+            notes.append("Lunch was left out because this outing ends by noon.")
+            continue
+        label = "lunch" if category == "food" and lunch else STOP_LABELS[category]
+        groups.setdefault(reasons.get(category), []).append(label)
+    for reason, labels in groups.items():
+        subject = " and ".join(labels) if len(labels) <= 2 else ", ".join(labels[:-1]) + f", and {labels[-1]}"
+        verb = "was" if len(labels) == 1 else "were"
+        explanation = f"because {reason}" if reason else "of this plan"
+        notes.append(f"{subject.capitalize()} {verb} left out {explanation}.")
+    return " ".join(notes) or None
+
+
+def itinerary_trade_off(
+    visits: list[Visit], places: list[Place], eligible: list[Place], request: PlanRequest,
+    walking_changes: set[Category], *, drafted: bool,
+) -> str | None:
+    selected = tuple(visit.place for visit in visits)
+    missing = missed_interests(request, {place.category for place in selected})
+    reserved = upper_cost(selected) + sum(place.price is None for place in selected)
+    vegetarian = bool(normalized_constraints(request) & VEGETARIAN)
+    lunch = requests_lunch(request)
+    reasons: dict[Category, str] = {}
+    for category in missing:
+        options = [place for place in places if place.category == category]
+        if vegetarian and category == "food" and options and not any(place.vegetarian is True for place in options):
+            reasons[category] = "the listings did not confirm vegetarian options"
+            continue
+        if options and all(place.saturday_hours is None for place in options):
+            reasons[category] = "the listings did not provide Saturday opening hours"
+            continue
+        candidates = [place for place in eligible if place.category == category]
+        if not candidates:
+            if request.budget == 0 and category == "food":
+                reasons[category] = "no free meal could be confirmed for the zero-spend budget"
+            elif not options:
+                reasons[category] = "there was no matching stop in the available listings"
+            elif all(place.price is None or place.currency != request.currency for place in options):
+                reasons[category] = "the listings did not provide usable prices"
+            continue
+        if all(reserved + upper_cost((place,)) + (place.price is None) > request.budget for place in candidates):
+            reasons[category] = "adding it to these stops would exceed your budget"
+        elif not any(schedule((place,), request, shortlist_walk, lunch=lunch, allow_shorter=drafted) for place in candidates):
+            reasons[category] = "the listed hours and visit lengths did not fit your time window"
+        elif category in walking_changes:
+            reasons[category] = "the walking checks changed which stops could fit together"
+    return trade_off_note(request, missing, reasons)
+
+
 def render_itinerary(
-    visits: list[Visit], city: City, request: PlanRequest, intent: Intent
+    visits: list[Visit], city: City, request: PlanRequest, intent: Intent, trade_off: str | None,
 ) -> Itinerary:
     known_maximum = upper_cost(tuple(visit.place for visit in visits))
     unpriced_meals = sum(visit.place.price is None and visit.place.category == "food" for visit in visits)
@@ -357,12 +427,6 @@ def render_itinerary(
                 draft_order=place.draft_order,
             )
         )
-    matched = {visit.place.category for visit in visits}
-    missed = set(interest_categories(request)) - matched
-    trade_off = None
-    if missed:
-        priorities = " and ".join(dict.fromkeys(visit.place.category.replace("park", "walking") for visit in visits))
-        trade_off = f"This route prioritises {priorities} for the available budget and time."
     return Itinerary(
         city=CityView(name=city.name, region=city.region, country_code=city.country_code),
         currency=request.currency or "INR",
@@ -380,26 +444,33 @@ def render_itinerary(
     )
 
 
-def draft_starter_steps(request: PlanRequest, draft: ItineraryDraft, location: str) -> list[StarterStep]:
+def draft_starter_steps(
+    request: PlanRequest, draft: ItineraryDraft, location: str,
+) -> tuple[list[StarterStep], str | None]:
     blocks = []
     seen = set()
+    reasons: dict[Category, str] = {}
     cursor = request.start
     lunch = requests_lunch(request)
     for stop in draft.stops:
         name = stop.name.casefold()
         meal = stop.category == "food"
-        if name in seen or (meal and request.budget == 0):
+        if name in seen:
+            continue
+        if meal and request.budget == 0:
+            reasons["food"] = "the zero-spend starter plan has no meal allowance"
             continue
         start = max(cursor, LUNCH_START) if meal and lunch else cursor
         end = min(start + stop.visit_minutes, request.end)
         if end - start < 15:
+            reasons[stop.category] = "there was not enough time after the other suggested stops"
             continue
         blocks.append((stop, start, end))
         seen.add(name)
         cursor = end + 15
 
     if not blocks:
-        return []
+        return [], None
     cap = request.budget // len(blocks)
     vegetarian = bool(normalized_constraints(request) & VEGETARIAN)
     steps = []
@@ -418,7 +489,12 @@ def draft_starter_steps(request: PlanRequest, draft: ItineraryDraft, location: s
             why_it_fits=stop.reason,
             checks=checks,
         ))
-    return steps
+    missing = missed_interests(request, {stop.category for stop, _, _ in blocks})
+    drafted_categories = {stop.category for stop in draft.stops}
+    for category in missing:
+        if category not in drafted_categories:
+            reasons[category] = "the AI draft did not include a matching suggestion"
+    return steps, trade_off_note(request, missing, reasons)
 
 
 def starter_plan(
@@ -434,10 +510,15 @@ def starter_plan(
     location = city.label if city else ", ".join(
         part for part in (request.city, request.region, request.country_code) if part
     )
-    if draft and (draft_steps := draft_starter_steps(request, draft, location)):
+    currency = request.currency or "INR"
+    window = {"window_start": clock(request.start), "window_end": clock(request.end)}
+    draft_steps, draft_trade_off = draft_starter_steps(request, draft, location) if draft else ([], None)
+    if draft_steps:
         add_trace(trace, "build_starter_plan", "Used the AI draft for suggested stops, time blocks and spending caps.", "warning")
         return StarterPlan(
-            outline=StarterOutline(location=location, currency=request.currency or "INR", steps=draft_steps, source="ai"),
+            outline=StarterOutline(
+                location=location, currency=currency, steps=draft_steps, source="ai", trade_off=draft_trade_off, **window,
+            ),
             reason=reason,
             trace=trace,
         )
@@ -462,6 +543,7 @@ def starter_plan(
     meal_start = activity_end + 15
     if requests_lunch(request):
         meal_start = max(meal_start, LUNCH_START)
+    scheduled: set[Category] = {category}
     if include_food and meal_start < request.end:
         vegetarian = bool(normalized_constraints(request) & VEGETARIAN)
         food_query = "vegetarian cafés and restaurants" if vegetarian else "cafés and restaurants"
@@ -488,9 +570,16 @@ def starter_plan(
                 suggested_place=suggested_place(food_suggestion),
             )
         )
+        scheduled.add("food")
+    missing = missed_interests(request, scheduled)
+    reasons = {item: "this starter outline covers one primary activity and a meal block when it fits" for item in missing}
+    if request.budget == 0:
+        reasons["food"] = "the zero-spend starter plan has no meal allowance"
     add_trace(trace, "build_starter_plan", "Prepared time blocks and suggested spending caps.", "warning")
     return StarterPlan(
-        outline=StarterOutline(location=location, currency=request.currency or "INR", steps=steps),
+        outline=StarterOutline(
+            location=location, currency=currency, steps=steps, trade_off=trade_off_note(request, missing, reasons), **window,
+        ),
         reason=reason,
         trace=trace,
     )
@@ -804,8 +893,11 @@ async def build_plan(
 ) -> PlanResult:
     documented, eligible = candidates_for(places, request)
     visits = choose_visits(eligible, request, intent, shortlist_walk, preferred, drafted=drafted)
+    walking_changes: set[Category] = set()
     if maps:
+        categories_before_check = {visit.place.category for visit in visits}
         visits = await verify_live_visits(visits, eligible, request, intent, maps, trace, preferred, drafted=drafted)
+        walking_changes = categories_before_check - {visit.place.category for visit in visits}
     lookup_issue = maps.lookup_issue if maps else None
     if lookup_issue == "places_quota_exhausted":
         add_trace(trace, "places_search_limit", "Google Places reached its daily limit. Stopped additional Text Search requests.", "warning")
@@ -822,7 +914,11 @@ async def build_plan(
             add_trace(trace, "check_meal_budget", "Set a spending cap for a meal with unlisted prices.", "warning")
         count = len(visits)
         add_trace(trace, "build_itinerary", f"Checked hours, budget and walking time for {count} {'stop' if count == 1 else 'stops'}.")
-        return Planned(plan=render_itinerary(visits, city, request, intent), mode=mode, trace=trace, fallback_reason=lookup_issue)
+        trade_off = itinerary_trade_off(visits, places, eligible, request, walking_changes, drafted=drafted)
+        return Planned(
+            plan=render_itinerary(visits, city, request, intent, trade_off),
+            mode=mode, trace=trace, fallback_reason=lookup_issue,
+        )
     if lookup_issue or lookup_failed or not places or len(documented) < len(places):
         return starter_plan(request, intent, trace, reason, city, tuple(places), draft=draft)
     return show_no_plan(request, documented, eligible, trace)

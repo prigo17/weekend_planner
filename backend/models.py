@@ -225,8 +225,11 @@ class StarterStep(BaseModel):
 class StarterOutline(BaseModel):
     location: str
     currency: str
+    window_start: str
+    window_end: str
     steps: list[StarterStep]
     source: Literal["ai"] | None = None
+    trade_off: str | None = None
 
 
 class Result(BaseModel):
