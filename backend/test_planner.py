@@ -35,7 +35,7 @@ class FullPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["mode"], "fallback")
         draft = next(step for step in result["trace"] if step["step"] == "draft_itinerary")
         self.assertEqual(draft["status"], "warning")
-        self.assertIn("credentials are missing for OpenAI and Google Maps", draft["summary"])
+        self.assertEqual(draft["summary"], "A draft was unavailable. Used the built-in planning rules.")
         plan = result["plan"]
         self.assertEqual(plan["city"]["name"], "Bengaluru")
         self.assertEqual(plan["currency"], "INR")

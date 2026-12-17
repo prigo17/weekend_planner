@@ -255,7 +255,7 @@ async def revise_plan(request: PlanRequest, context: RevisionContext, providers:
     intent = context.intent or rules_intent(request)
     preferred = tuple(reference.place_id for reference in context.selected)
     summary = (
-        "Reused your preferences and saved AI suggestions for the budget or time edit."
+        "Reused your preferences and saved stops for the budget or time edit."
         if context.starter_draft else
         "Reused the existing city context, preferences and saved stop IDs for the budget or time edit."
     )

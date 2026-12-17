@@ -6,7 +6,7 @@ const fallbackMessages: Record<FallbackReason, string> = {
   lookup_timeout: "Google Maps took too long to respond. Generate a fresh plan to retry the live checks.",
   lookup_unavailable: "Live place lookup is unavailable for this request.",
   sparse_data: "The listings lacked details needed for a confirmed itinerary.",
-  model_timeout: "The AI draft timed out. The planner built this itinerary from the available place listings.",
+  model_timeout: "The draft timed out. The planner built this itinerary from the available place listings.",
 };
 
 function Trace({ steps }: { steps: TraceStep[] }) {
@@ -166,17 +166,17 @@ function ItineraryCard({ plan, preferQuiet, fallbackReason }: {
 }
 
 function StarterCard({ outline, reason }: { outline: StarterOutline; reason: StarterReason }) {
-  const aiDraft = outline.source === "ai";
+  const hasDraft = outline.source === "ai";
   const minutes = outline.steps.reduce((total, step) => total + minutesBetween(step.start_time, step.end_time), 0);
   const totalCap = outline.steps.reduce((total, step) => total + step.spend_cap, 0);
   return (
     <>
-      <p className="result-kicker">{aiDraft ? "AI starter plan" : "Starter plan"}</p>
+      <p className="result-kicker">Starter plan</p>
       <h2 id="result-heading">{outline.location}</h2>
       <p className="result-note" role="status">{fallbackMessages[reason]}</p>
       <p className="result-note">
-        {aiDraft
-          ? "AI-suggested stops and times. Verify the places, opening hours, prices and travel before you go."
+        {hasDraft
+          ? "These stops and times are suggestions. Verify the places, opening hours, prices and travel before you go."
           : "Use these time blocks and spend caps as a starting point."}
       </p>
       <PlanSummary
@@ -202,8 +202,8 @@ function StarterCard({ outline, reason }: { outline: StarterOutline; reason: Sta
             <p>{step.why_it_fits}</p>
             <ul className="checks">{step.checks.map((check) => <li key={check}>{check}</li>)}</ul>
             <div className="stop-links">
-              <a href={step.search_url} target="_blank" rel="noreferrer" aria-label={aiDraft ? `Find ${step.activity} on Google Maps` : undefined}>
-                {aiDraft ? "Find on Google Maps ↗" : "Search nearby ↗"}
+              <a href={step.search_url} target="_blank" rel="noreferrer" aria-label={hasDraft ? `Find ${step.activity} on Google Maps` : undefined}>
+                {hasDraft ? "Find on Google Maps ↗" : "Search nearby ↗"}
               </a>
               {step.suggested_place && (
                 <a href={step.suggested_place.maps_url} target="_blank" rel="noreferrer">{step.suggested_place.name} on Google Maps ↗</a>

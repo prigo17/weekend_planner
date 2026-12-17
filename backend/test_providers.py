@@ -206,7 +206,7 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["mode"], "fallback")
         self.assertEqual(result["fallback_reason"], "model_timeout")
         draft = next(step for step in result["trace"] if step["step"] == "draft_itinerary")
-        self.assertIn("The AI draft timed out", draft["summary"])
+        self.assertEqual(draft["summary"], "The draft timed out. Used the built-in planning rules.")
 
     async def test_failed_walking_route_still_produces_a_valid_single_stop(self):
         self.routing_fails = True
@@ -410,6 +410,10 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outline["steps"][1]["start_time"], "12:00")
         self.assertIn("Confirm the menu has vegetarian options.", outline["steps"][1]["checks"])
         self.assertTrue(all("Pune" in step["search_url"] for step in outline["steps"]))
+        self.assertIn("the draft did not include a matching stop", outline["trade_off"])
+        trace = {step["step"]: step["summary"] for step in result["trace"]}
+        self.assertEqual(trace["draft_itinerary"], "Drafted a route with 3 stops and suggested visit lengths.")
+        self.assertEqual(trace["build_starter_plan"], "Used the draft to suggest stops, visit times and spending caps.")
         self.assertEqual([call.url.host for call in self.calls], ["api.openai.com"])
 
         self.calls.clear()
@@ -420,6 +424,7 @@ class ProviderPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         revised = response.json()
         self.assertEqual(revised["outline"]["source"], "ai")
+        self.assertEqual(revised["trace"][0]["summary"], "Reused your preferences and saved stops for the budget or time edit.")
         self.assertEqual((revised["outline"]["window_start"], revised["outline"]["window_end"]), ("10:00", "13:00"))
         steps = revised["outline"]["steps"]
         self.assertEqual([step["activity"] for step in steps], ["Example Palace", "Example Café"])

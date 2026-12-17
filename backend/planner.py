@@ -493,7 +493,7 @@ def draft_starter_steps(
     drafted_categories = {stop.category for stop in draft.stops}
     for category in missing:
         if category not in drafted_categories:
-            reasons[category] = "the AI draft did not include a matching suggestion"
+            reasons[category] = "the draft did not include a matching stop"
     return steps, trade_off_note(request, missing, reasons)
 
 
@@ -514,7 +514,7 @@ def starter_plan(
     window = {"window_start": clock(request.start), "window_end": clock(request.end)}
     draft_steps, draft_trade_off = draft_starter_steps(request, draft, location) if draft else ([], None)
     if draft_steps:
-        add_trace(trace, "build_starter_plan", "Used the AI draft for suggested stops, time blocks and spending caps.", "warning")
+        add_trace(trace, "build_starter_plan", "Used the draft to suggest stops, visit times and spending caps.", "warning")
         return StarterPlan(
             outline=StarterOutline(
                 location=location, currency=currency, steps=draft_steps, source="ai", trade_off=draft_trade_off, **window,
@@ -951,16 +951,10 @@ async def generate_plan(request: PlanRequest, providers: Providers) -> PlanningR
     )
     intent = rules_intent(request)
     if draft:
-        add_trace(trace, "draft_itinerary", f"GPT proposed an ordered route with {len(draft.stops)} stops and visit lengths.")
+        count = len(draft.stops)
+        add_trace(trace, "draft_itinerary", f"Drafted a route with {count} {'stop' if count == 1 else 'stops'} and suggested visit lengths.")
     else:
-        missing = [
-            name for name, provider in (("OpenAI", providers.ai), ("Google Maps", providers.maps)) if provider is None
-        ]
-        cause = "The AI draft was unavailable."
-        if model_timed_out:
-            cause = "The AI draft timed out."
-        elif missing:
-            cause = f"Backend credentials are missing for {' and '.join(missing)}."
+        cause = "The draft timed out." if model_timed_out else "A draft was unavailable."
         add_trace(trace, "draft_itinerary", f"{cause} Used the built-in planning rules.", "warning")
     demo = demo_city_for(request)
     if cities is None:

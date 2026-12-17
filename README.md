@@ -17,7 +17,7 @@ uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
 
 Use `--env-file .env` each time you start the backend to load the credentials from the file. Restart FastAPI after editing it.
 
-To try the AI starter plan with Google Maps disabled, start FastAPI with the OpenAI key configured and override the Maps key for that process.
+To try the starter plan with Google Maps disabled, start FastAPI with the OpenAI key configured and override the Maps key for that process.
 
 ```sh
 cd backend
@@ -52,7 +52,7 @@ FastAPI derives a revision signing key from the configured server-side provider 
 ## Check the app
 
 - Enter the assignment's Bangalore request and select **Generate plan**. Check that the result shows named stops, a vegetarian food option, fit explanations and a trace. The itinerary should stay between 10:00 and 14:00 and within the ₹2,000 per-person budget. [Assignment inputs](INSTRUCTIONS.MD#required-input)
-- For a live generation, look for **Draft Itinerary** in the planner trace. A successful GPT call records that GPT proposed an ordered route. A verified GPT itinerary has `mode: "ai"` in the API response. Budget and time revisions usually reuse saved stops and show **Restore Revision Context**.
+- For a live generation, look for **Draft Itinerary** in the planner trace. It describes the drafted route and suggested visit lengths. With Google Maps disabled, check for **Starter plan** and the details to verify before visiting. A verified GPT itinerary has `mode: "ai"` in the API response. Budget and time revisions usually reuse saved stops and show **Restore Revision Context**.
 - With live providers, try **Udaipur** for four hours and **Jaipur** for six hours from 10:00. Use interests such as food, walks and monuments, select vegetarian, and ask for scenic stops followed by lunch. Check the named visits, confirmed walks, listed prices or spending caps, and flexible time within the window.
 - On each city's result, lower the budget from ₹2,000 to ₹1,500 and select **Revise plan**. Then shorten the window and revise again. Check the spending and time limits, and look for the saved context and refreshed stops in the trace.
 - Try **Udupi** with the keys unset to exercise the starter time blocks, spending caps, and local search links.

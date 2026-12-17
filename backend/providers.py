@@ -375,7 +375,8 @@ ITINERARY_INSTRUCTIONS = (
     "on a longer outing. Try to keep lunch below half of the budget so the activity stops still fit. "
     "For each stop, suggest a nearby named backup in the same neighborhood or an empty string. Use sightseeing for historical "
     "landmarks and viewpoint visits. Use food for meals. Give a specific reason tied to the trip and preferences, "
-    "without asserting hours, fees, menu details, crowd levels or walking times. The app verifies those facts separately."
+    "without asserting hours, fees, menu details, crowd levels or walking times. The app verifies those facts separately. "
+    "Address the traveller directly and focus each reason on the stop and their preferences."
 )
 
 
